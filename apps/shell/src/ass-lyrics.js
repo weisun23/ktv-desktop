@@ -97,7 +97,8 @@ function buildAss(lines, opts = {}) {
     const L = lines[i];
     if (!L || !Array.isArray(L.words) || !L.words.length) continue;
     const next = lines[i + 1];
-    const end = next && next.time > L.time ? next.time : L.time + (L.duration || 5000);
+    const naturalEnd = Number(L.time)+(Number(L.duration)||5000);
+    const end=L.explicitEnd?Math.min(naturalEnd,next&&next.time>L.time?next.time:naturalEnd):(next&&next.time>L.time?next.time:naturalEnd);
     let text = '';
     for (const w of L.words) {
       const cs = Math.max(1, Math.round((Number(w.d) || 0) / 10));
@@ -174,10 +175,14 @@ function bodyOf(line, leadMs) {
   if (!Array.isArray(line.words) || !line.words.length) return plainTextOf(line);
   let text = '';
   if (leadMs > 0) text += `{\\kf${Math.max(1, Math.round(leadMs / 10))}} `;
+  let cursor=Number(line.time)||0;
   for (const w of line.words) {
     const clean = assEscape(w.text);
     if (!clean) continue;
+    const start=Number.isFinite(Number(w.t))?Number(w.t):cursor;
+    if(start>cursor+9)text+=`{\\kf${Math.round((start-cursor)/10)}} `;
     text += `{\\kf${Math.max(1, Math.round((Number(w.d) || 0) / 10))}}${clean}`;
+    cursor=Math.max(start,cursor)+Math.max(0,Number(w.d)||0);
   }
   return text;
 }
@@ -225,9 +230,8 @@ function buildRollingAss(lines, opts = {}) {
     const L = list[i];
     const next = list[i + 1];
     const start = Math.max(0, Number(L.time) || 0);
-    const end = next && Number(next.time) > start
-      ? Number(next.time)
-      : start + (Number(L.duration) || 5000);
+    const naturalEnd=start+(Number(L.duration)||5000), nextStart=next&&Number(next.time)>start?Number(next.time):null;
+    const end=L.explicitEnd?Math.min(naturalEnd,nextStart??naturalEnd):(nextStart??naturalEnd);
     const inAt = Math.max(0, start - slide);
     // 当前行从下方滑到左侧；slide=0 时静态定位。
     const enter = slide > 0

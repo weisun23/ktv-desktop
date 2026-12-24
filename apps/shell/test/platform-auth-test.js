@@ -77,7 +77,7 @@ async function t(name, fn) {
       safeStorage: { isEncryptionAvailable: () => false, encryptString: () => Buffer.alloc(0), decryptString: () => '' },
       session: { fromPartition: () => ({ cookies: { get: async () => [] } }) },
     });
-    const r = await denied.importCookie('migu', 'userid=abc');
+    const r = await denied.importCookie('migu', 'music_token=fixture; userid=abc');
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.reason, 'SAFE_STORAGE_UNAVAILABLE');
   });

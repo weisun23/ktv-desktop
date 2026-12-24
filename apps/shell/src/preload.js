@@ -106,6 +106,8 @@ contextBridge.exposeInMainWorld('ktv', {
     hot: (opts) => ipcRenderer.invoke('online:hot', opts),
     search: (opts) => ipcRenderer.invoke('online:search', opts),
     play: (item) => ipcRenderer.invoke('online:play', item),
+    bindLocalAudio: (item) => ipcRenderer.invoke('online:bindLocalAudio', item),
+    bindLocalMv: (item) => ipcRenderer.invoke('online:bindLocalMv', item),
   },
   auth: {
     status: () => ipcRenderer.invoke('auth:status'),
@@ -115,7 +117,20 @@ contextBridge.exposeInMainWorld('ktv', {
   },
   lyrics: {
     get: (songId) => ipcRenderer.invoke('lyrics:get', songId),
+    bind: (songId) => ipcRenderer.invoke('lyrics:bind',songId),
+    discover: (songId) => ipcRenderer.invoke('lyrics:discover',songId),
     setVideoText: (text) => ipcRenderer.invoke('lyrics:setVideoText', text),
+    sources: {
+      list: () => ipcRenderer.invoke('lyrics:sources:list'),
+      configure: (patch) => ipcRenderer.invoke('lyrics:sources:configure', patch),
+      remove: (id) => ipcRenderer.invoke('lyrics:sources:remove', id),
+      addFolder: (name) => ipcRenderer.invoke('lyrics:sources:addFolder', name),
+      addLibrary: (config) => ipcRenderer.invoke('lyrics:sources:addLibrary', config),
+      addJellyfin: (config) => ipcRenderer.invoke('lyrics:sources:addJellyfin', config),
+      search: (query) => ipcRenderer.invoke('lyrics:sources:search', query),
+      select: (token,songId) => ipcRenderer.invoke('lyrics:sources:select', token,songId),
+      offset: (value, id) => ipcRenderer.invoke('lyrics:sources:offset', value, id),
+    },
   },
   cache: {
     dir: () => ipcRenderer.invoke('cache:dir'),

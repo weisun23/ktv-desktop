@@ -1,6 +1,6 @@
 {
   "name": "@ktv/shell",
-  "version": "0.5.11",
+  "version": "0.5.21",
   "private": true,
   "description": "Windows 桌面版 KTV 点歌系统",
   "main": "src/main.js",
@@ -17,7 +17,8 @@
   "dependencies": {
     "@ktv/ktv-api": "file:../../packages/ktv-api",
     "@ktv/player": "file:../player",
-    "qrcode-generator": "^2.0.4"
+    "qrcode-generator": "^2.0.4",
+    "sax": "1.6.1"
   },
   "devDependencies": {
     "electron": "^33.0.0",
@@ -58,6 +59,22 @@
       {
         "from": "../web/dist",
         "to": "app/web"
+      },
+      {
+        "to": "licenses",
+        "from": "../../LICENSES"
+      },
+      {
+        "to": "licenses/KTV-License.txt",
+        "from": "../../LICENSE"
+      },
+      {
+        "to": "licenses/THIRD_PARTY_NOTICES.md",
+        "from": "../../THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "to": "licenses/CREDITS.md",
+        "from": "../../CREDITS.md"
       }
     ],
     "asarUnpack": [
@@ -78,7 +95,8 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "artifactName": "KTV.${version}.${ext}"
     },
     "nsis": {
       "include": "build/installer.nsh",
@@ -87,7 +105,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "KTV点歌系统"
+      "shortcutName": "KTV点歌系统",
+      "artifactName": "KTV.Setup.${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "KTV.${version}.${ext}"
     }
   }
 }

@@ -27,7 +27,7 @@
         <span>手机点歌</span>
         <i class="lan-dot"></i>
       </button>
-      <button class="gear" title="设置" aria-label="设置" @click="settingsOpen = true">
+      <button class="gear" title="设置" aria-label="设置" @click="settingsSection = ''; settingsOpen = true">
         <Icon name="gear" :size="17" />
       </button>
       <div class="clock">{{ clock }}</div>
@@ -36,7 +36,7 @@
     <main class="main" :style="mainStyle">
       <section class="left">
         <div class="stage"><VideoStage :active="hasVideo && !modalOpen" :audio="hasMedia && !hasVideo" :song="status.song" :lan-info="lanInfo" @open-lan="openLan" /></div>
-        <LyricsBar v-show="!fullscreen && showLyrics" :song-id="status.song?.id || ''" :time="status.time" :playing="status.playing" @line="onLyricLine" />
+        <LyricsBar v-show="(!fullscreen && showLyrics) || (hasMedia && lyricsOnVideo && (!hasVideo || !lyricsAvailable))" :revision="lyricsRevision" :song-id="String(status.song?.id || '')" :time="status.time - lyricsOffsetMs" :playing="status.playing" @line="onLyricLine" @availability="lyricsAvailable = $event" @bind="bindCurrentLyrics" @search="openLyricSearch" />
         <PlayerControls
           :song-name="displayName"
           :song-singer="displaySinger"
@@ -53,11 +53,13 @@
           :queue-length="status.queueLength || 0"
           :fullscreen="fullscreen"
           :show-lyrics="showLyrics"
-          :lyrics-on-video="lyricsOnVideo"
+          :lyrics-on-video="lyricsOnVideo && lyricsAvailable"
+          :lyrics-searching="lyricBusy"
           :pitch="status.pitch || 0"
           :pitch-supported="!!status.pitchSupported"
           @toggle="call('toggle')"
           @lyrics="toggleLyrics"
+          @lyrics-search="openLyricSearch"
           @fullscreen="toggleFullscreen"
           @next="skipSong"
           @seek="(ms) => call('seek', ms)"
@@ -120,7 +122,8 @@
 
     <PlaylistPicker ref="playlistPicker" :open="pickerOpen" @close="pickerOpen = false" @picked="onPlaylistPicked" />
 
-    <SettingsDialog :open="settingsOpen" :status="status" @close="settingsOpen = false" @changed="onSettingsChanged" @open-auth="openAuth" @open-lan="openLan" />
+    <SettingsDialog :open="settingsOpen" :initial-section="settingsSection" :status="status" @close="settingsOpen = false" @lyrics-bound="lyricsRevision++" @changed="onSettingsChanged" @open-auth="openAuth" @open-lan="openLan" />
+    <LyricSearchDialog :open="lyricSearchOpen" :song="status.song" :duration="status.length" :initial="lyricSearchResult" @close="closeLyricSearch" @applied="lyricApplied" @changed="lyricsRevision++" />
     <LanQrDialog :open="lanOpen" @close="lanOpen = false" @changed="refreshLan" />
     <PlatformAuthDialog :open="authOpen" :initial-platform="authPlatform" @close="authOpen = false" @changed="onAuthChanged" />
 
@@ -131,10 +134,11 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import VideoStage from './components/VideoStage.vue'
 import PlayerControls from './components/PlayerControls.vue'
 import LyricsBar from './components/LyricsBar.vue'
+import LyricSearchDialog from './components/LyricSearchDialog.vue'
 import SidePanel from './components/SidePanel.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import Icon from './components/Icon.vue'
@@ -174,6 +178,7 @@ const downloading = ref({})
 const counts = ref({ history: 0, playlists: 0 })
 const side = ref(null)
 const settingsOpen = ref(false)
+const settingsSection = ref('')
 const authOpen = ref(false)
 const authPlatform = ref('qq')
 const lanOpen = ref(false)
@@ -181,6 +186,22 @@ const lanInfo = ref({ running: false, disabled: false, port: 8088, url: '', addr
 const fullscreen = ref(false)
 const controlsVisible = ref(true)
 // 歌词条开关：MV 大多自带内嵌歌词，用户可能不需要再叠一条
+const lyricsRevision = ref(0)
+const lyricsAvailable = ref(false)
+const lyricSearchOpen = ref(false)
+const lyricSearchResult = ref(null)
+const lyricBusy = ref(false)
+let lyricRequest = 0
+const lyricSongId = computed(()=>String(status.value.song?.id||''))
+watch(lyricSongId,()=>{
+  lyricRequest++
+  lyricBusy.value=false
+  lyricsAvailable.value=false
+  lyricSearchOpen.value=false
+  lyricSearchResult.value=null
+})
+const bindingLyrics = ref(false)
+const lyricsOffsetMs = ref(0)
 const showLyrics = ref(true)
 // 歌词是否画进视频画面里（ASS 字幕：居中 + 滚动 + 逐字上色）。视频是原生子窗口，HTML 叠不上去。
 const lyricsOnVideo = ref(true)
@@ -199,7 +220,7 @@ const currentLine = ref('')      // 当前歌词行（设置变更时用它重�
 let lastVideoLine = null
 const pickerOpen = ref(false)
 // 原生视频窗口永远盖在 HTML 之上，弹窗打开时必须把它藏掉，否则弹窗会被挖掉一块
-const modalOpen = computed(() => settingsOpen.value || pickerOpen.value || authOpen.value || lanOpen.value)
+const modalOpen = computed(() => settingsOpen.value || pickerOpen.value || authOpen.value || lanOpen.value || lyricSearchOpen.value)
 const playlistPicker = ref(null)
 
 // ⚠️ 不能只看 filePath：队列放完之后 player.stop() 并**不会清掉** filePath，
@@ -443,12 +464,63 @@ async function toggleVocalMode() {
   await call('setVocalMode', next)
 }
 
-async function toggleLyrics() {
-  lyricsOnVideo.value = !lyricsOnVideo.value
-  lastVideoLine = null
-  try { await bridge.settings.update({ lyricsOnVideo: lyricsOnVideo.value }) } catch { /* 存不上也不影响本次 */ }
+async function bindCurrentLyrics() {
+  if (bindingLyrics.value) return
+  bindingLyrics.value = true
+  try {
+    showToast('正在打开本地歌词选择窗口…', 'ok', 3000)
+    const id=lyricSongId.value
+    const r = await bridge.lyrics.bind(id)
+    if(id!==lyricSongId.value)return
+    if (r.canceled) { showToast('已取消，原歌词不变'); return }
+    if (!r.ok) { showToast(r.error || '绑定失败'); return }
+    await onSettingsChanged()
+    lyricsRevision.value++
+    showToast(r.warning || '已绑定本地歌词。', 'ok')
+  } catch (e) { showToast('歌词绑定失败：' + e.message) }
+  finally { bindingLyrics.value = false }
 }
-
+function closeLyricSearch(){
+  lyricSearchOpen.value=false
+  lyricSearchResult.value=null
+}
+function openLyricSearch(initial=null) {
+  if(!lyricSongId.value){showToast('请先播放曲目，再搜索歌词。');return}
+  lyricSearchResult.value=initial?.candidates?initial:null
+  lyricSearchOpen.value=true
+}
+async function lyricApplied(r){
+  closeLyricSearch()
+  lyricsOnVideo.value=true
+  lastVideoLine=null
+  await onSettingsChanged()
+  lyricsRevision.value++
+  showToast(r?.warning || ('已应用同步歌词'+(r?.source?' · '+r.source:'')),'ok')
+}
+async function toggleLyrics() {
+  if(!lyricSongId.value){showToast('请先播放曲目，再显示或搜索歌词。');return}
+  if(lyricBusy.value)return
+  if(lyricsAvailable.value&&lyricsOnVideo.value){
+    lyricsOnVideo.value=false
+    lastVideoLine=null
+    try{await bridge.settings.update({lyricsOnVideo:false})}catch{}
+    return
+  }
+  const id=lyricSongId.value, seq=++lyricRequest
+  lyricBusy.value=true
+  try{
+    showToast('正在自动搜索当前曲目的同步歌词…','ok',2500)
+    const result=await bridge.lyrics.discover(id)
+    if(seq!==lyricRequest||id!==lyricSongId.value||result?.stale)return
+    if(result?.applied){await lyricApplied(result)}
+    else {
+      openLyricSearch(result||{candidates:[],statuses:[],selectionError:'歌词搜索不可用，请手动导入。'})
+      if(result?.error)showToast(result.error)
+    }
+  }catch(e){
+    if(seq===lyricRequest&&id===lyricSongId.value){openLyricSearch({candidates:[],statuses:[],selectionError:'歌词搜索失败：'+e.message})}
+  }finally{if(seq===lyricRequest)lyricBusy.value=false}
+}
 /** 切数据源模式（麦动曲库 / 在线源）。 */
 async function setSourceMode(mode) {
   const m = mode === 'online' ? 'online' : 'maidong'
@@ -484,6 +556,7 @@ async function onSettingsChanged() {
   refreshCounts()
   try {
     const s = await bridge.settings.get()
+    lyricsOffsetMs.value = Number(s.lyricsOffsetMs) || 0
     // 主题改动要立刻生效（在设置页点一下就得变）
     if (typeof s.theme === 'string' && s.theme !== theme.value) applyTheme(s.theme)
     if (typeof s.uiDensity === 'string') applyDensity(s.uiDensity)
@@ -531,7 +604,7 @@ function isEditableTarget(e) {
 
 function onKey(e) {
   bumpActivity()
-  if (isEditableTarget(e)) return
+  if (modalOpen.value || isEditableTarget(e)) return
   const k = e.key.toLowerCase()
   if (e.code === 'Space') { e.preventDefault(); call('toggle') }
   else if (e.key === 'ArrowLeft') { e.preventDefault(); call('seekRelative', -5000) }
@@ -575,6 +648,7 @@ onMounted(async () => {
 
   try {
     const s = await bridge.settings.get()
+    lyricsOffsetMs.value = Number(s.lyricsOffsetMs) || 0
     if (typeof s.volume === 'number') await bridge.player.setVolume(s.volume)
     if (s.defaultVocalMode) await bridge.player.setVocalMode(s.defaultVocalMode)
     if (typeof s.showLyrics === 'boolean') showLyrics.value = s.showLyrics

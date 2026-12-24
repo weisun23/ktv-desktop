@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 const SCHEMA_VERSION = 3;
 /** 搜索历史最多留几条（遥控器输入麻烦，常用词点一下比重新输强） */
@@ -38,6 +39,34 @@ const QueueStatus = Object.freeze({
   Played: 'played',
 });
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isId(value) {
+  return (typeof value === 'string' && value.trim().length > 0)
+    || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function idList(value) {
+  return Array.isArray(value) ? value.filter(isId) : [];
+}
+
+function normalizePlaylists(raw) {
+  // 歌单名是用户自由输入，不能查到 Object.prototype 上的同名属性。
+  const playlists = Object.create(null);
+  if (isRecord(raw)) {
+    for (const [name, ids] of Object.entries(raw)) playlists[name] = idList(ids);
+  }
+  if (!Object.hasOwn(playlists, '我的收藏')) playlists.我的收藏 = [];
+  return playlists;
+}
+
+function playedAt(entry) {
+  const value = entry.playedAt;
+  return (typeof value === 'number' || typeof value === 'string') ? Number(value) || 0 : 0;
+}
+
 /**
  * 已唱去重：同一首只保留最近一次（按 playedAt 倒序后取首个）。
  * 老版本会累积重复条目，所以载入时也要过一遍。
@@ -45,8 +74,8 @@ const QueueStatus = Object.freeze({
 function dedupeHistory(list) {
   const seen = new Set();
   const out = [];
-  for (const h of [...list].sort((a, b) => (b.playedAt || 0) - (a.playedAt || 0))) {
-    if (!h || !h.songId || seen.has(h.songId)) continue;
+  for (const h of list.filter(h => isRecord(h) && isId(h.songId)).sort((a, b) => playedAt(b) - playedAt(a))) {
+    if (seen.has(h.songId)) continue;
     seen.add(h.songId);
     out.push(h);
   }
@@ -59,7 +88,7 @@ function emptyState() {
     queue: [],
     history: [],
     favorites: [],
-    playlists: { 我的收藏: [] },
+    playlists: normalizePlaylists(),
     searchHistory: [],
     onlineSaves: [],
     settings: {
@@ -204,11 +233,30 @@ class UserState {
     this.data = emptyState();
     this._saveTimer = null;
     this._loaded = false;
+    this._saveBlocked = false;
+    this._corruptState = false;
   }
 
   load() {
+    this._saveBlocked = false;
+    this._corruptState = false;
+    let contents;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      contents = fs.readFileSync(this.filePath);
+    } catch (e) {
+      this.data = emptyState();
+      // ENOENT 是首次启动。其他读失败可能只是文件临时锁定或权限异常：
+      // 本次仍能使用内存状态，但绝不能把原用户文件覆盖为空。
+      this._saveBlocked = e.code !== 'ENOENT';
+      if (this._saveBlocked) console.error('[state] 无法读取原状态，本次会话不落盘:', e.code || 'READ_FAILED');
+      this._loaded = true;
+      return this;
+    }
+
+    try {
+      // 接受 UTF-8 BOM，但拒绝损坏字节；勿用替换字符悄悄修改用户数据。
+      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents));
+      if (!isRecord(raw)) throw new Error('状态文件根节点不是对象');
       this.data = this._migrate(raw);
       // 刚启动时不可能有东西在播，但上次退出时正在播的条目状态是 playing。
       // 不降级的话它会一直挂着「已点」标：既不会被播放（takeNext 会跳过 playing），
@@ -216,24 +264,25 @@ class UserState {
       for (const q of this.data.queue) {
         if (q.status === QueueStatus.Playing) q.status = QueueStatus.Waiting;
       }
-      this._loaded = true;
     } catch {
       this.data = emptyState();
-      this._loaded = true;
+      this._corruptState = true;
+      console.warn('[state] 原状态文件损坏，下次保存前先保留原始字节');
     }
+    this._loaded = true;
     return this;
   }
 
   /** 兼容旧版本结构；缺字段一律补默认值。 */
   _migrate(raw) {
     const base = emptyState();
-    if (!raw || typeof raw !== 'object') return base;
-    const settings = { ...base.settings, ...(raw.settings || {}) };
+    if (!isRecord(raw)) return base;
+    const settings = { ...base.settings, ...(isRecord(raw.settings) ? raw.settings : {}) };
     // v1 -> v2 的一次性迁移：
     //   1. 画面歌词位置默认从"屏幕正中"改成"画面底部居中"（用户明确要求）
     //   2. 底部 HTML 歌词条关掉 —— 它和画面里的歌词重复，用户会以为出了 bug
     // 只对旧版本生效；用户之后自己改过的值不会被反复覆盖。
-    const ver = Number(raw.version) || 0;
+    const ver = (typeof raw.version === 'number' || typeof raw.version === 'string') ? Number(raw.version) || 0 : 0;
     if (ver < 2) {
       settings.lyricsPos = 'bottom';
       settings.showLyrics = false;
@@ -246,12 +295,14 @@ class UserState {
     if (ver < 3 && settings.videoDecoder === 'auto') settings.videoDecoder = 'software';
     return {
       version: SCHEMA_VERSION,
-      queue: Array.isArray(raw.queue) ? raw.queue : [],
+      queue: Array.isArray(raw.queue) ? raw.queue.filter(q => isRecord(q) && isId(q.songId)) : [],
       history: dedupeHistory(Array.isArray(raw.history) ? raw.history : []),
-      favorites: Array.isArray(raw.favorites) ? raw.favorites : [],
-      playlists: (raw.playlists && typeof raw.playlists === 'object') ? raw.playlists : base.playlists,
-      searchHistory: Array.isArray(raw.searchHistory) ? raw.searchHistory.slice(0, SEARCH_HISTORY_MAX) : [],
-      onlineSaves: Array.isArray(raw.onlineSaves) ? raw.onlineSaves : [],
+      favorites: idList(raw.favorites),
+      playlists: normalizePlaylists(raw.playlists),
+      searchHistory: Array.isArray(raw.searchHistory)
+        ? raw.searchHistory.filter(kw => typeof kw === 'string' && kw.trim()).slice(0, SEARCH_HISTORY_MAX) : [],
+      onlineSaves: Array.isArray(raw.onlineSaves)
+        ? raw.onlineSaves.filter(it => isRecord(it) && isId(it.platform) && isId(it.id)) : [],
       settings,
     };
   }
@@ -265,13 +316,24 @@ class UserState {
 
   flush() {
     if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    if (this._saveBlocked) return false;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      if (this._corruptState) {
+        const backup = `${this.filePath}.corrupt-${Date.now()}-${randomUUID()}`;
+        // 先保全确切字节（包括不可解码的损坏字节），失败则进入 catch，
+        // 不得继续写 tmp 或替换原文件。唯一备份名 + EXCL 防止覆盖历史备份。
+        fs.copyFileSync(this.filePath, backup, fs.constants.COPYFILE_EXCL);
+        this._corruptState = false;
+        console.warn('[state] 已保留损坏状态备份:', path.basename(backup));
+      }
       const tmp = `${this.filePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
       fs.renameSync(tmp, this.filePath);   // 原子替换，避免写一半损坏
+      return true;
     } catch (e) {
       console.error('[state] 保存失败:', e.message);
+      return false;
     }
   }
 

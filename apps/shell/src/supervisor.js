@@ -29,6 +29,7 @@ class PlaybackSupervisor {
     this.resolveUrl = resolveUrl;
     this.notify = notify || (() => {});
 
+    this.generation = 0;
     this.song = null;
     this.retries = 0;
     this.lastPosition = 0;
@@ -37,6 +38,7 @@ class PlaybackSupervisor {
 
   /** 换歌时重置状态。song 需带 accomp 与 playSource。 */
   setSong(song) {
+    this.generation++;
     this.song = song || null;
     this.retries = 0;
     this.lastPosition = 0;
@@ -51,7 +53,7 @@ class PlaybackSupervisor {
   /** 播放器报告异常时调用。 */
   async onFailure(reason) {
     if (this.recovering) return;
-    if (!this.song || this.song.playSource !== 'online') return;
+    if (!this.song || this.song.playSource !== 'online' || this.song.cachedFile) return;
     if (this.retries >= MAX_RETRIES) {
       this.notify({ kind: 'warn', text: `《${this.song.name}》播放中断，已重试 ${MAX_RETRIES} 次仍失败。` });
       return;
@@ -60,29 +62,34 @@ class PlaybackSupervisor {
     this.retries += 1;
     this.recovering = true;
     const resumeAt = this.lastPosition;
+    const generation = this.generation, owner = this.player, song = this.song;
+    const current = () => generation === this.generation && this.player === owner;
     try {
-      const resolved = await this.resolveUrl(this.song);
-      this.player.load(resolved.url, { accomp: this.song.accomp, isStream: true });
-      this.player.play();
+      const resolved = await this.resolveUrl(song);
+      if (!current()) return;
+      owner.load(resolved.url, { accomp: song.accomp, isStream: true });
+      owner.play();
 
-      const resumed = await this._seekWhenReady(resumeAt);
+      const resumed = await this._seekWhenReady(resumeAt, current);
+      if (!current()) return;
       this.notify({
         kind: 'ok',
         text: `《${this.song.name}》播放中断（${reason}），已重新取流`
           + (resumed ? `并从 ${Math.round(resumeAt / 1000)}s 续播` : ''),
       });
     } catch (err) {
+      if (!current()) return;
       this.notify({ kind: 'warn', text: `《${this.song.name}》重新取流失败：${err.message}` });
     } finally {
-      this.recovering = false;
+      if (generation === this.generation) this.recovering = false;
     }
   }
 
   /** 等媒体就绪后 seek 回断点位置。 */
-  async _seekWhenReady(positionMs) {
+  async _seekWhenReady(positionMs, current) {
     if (!positionMs || positionMs < 1000) return false;
     const deadline = Date.now() + SEEK_READY_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    while (current() && Date.now() < deadline) {
       const st = this.player.getStatus();
       if (st.time > 200) {
         this.player.seek(positionMs);

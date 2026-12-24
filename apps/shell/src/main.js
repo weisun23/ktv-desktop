@@ -39,21 +39,30 @@ if (!process.env.KTV_NODE_BIN) {
   const nb = paths.nodeBin();
   if (nb) process.env.KTV_NODE_BIN = nb;
 }
-const { createPlayer, VideoSurface, cursorPos, leftButtonDown, windowRect } = require('@ktv/player');
+const { createPlayer, resolveMpvPath, VideoSurface, cursorPos, leftButtonDown, windowRect } = require('@ktv/player');
 const ktvApi = require('@ktv/ktv-api');
 const { scanLibrary, resolveLocalMedia, listLocalFilenames } = require('./library');
+const { isMediaAvailable, PENDING_SUFFIX } = require('./cache-readiness');
 const { CatalogService } = require('./catalog');
 // 曲库安装管线：打包后它在 resources/app/services/catalog，不能用相对仓库路径
 const catalogInstaller = require(path.join(paths.catalogServiceDir(), 'src', 'install'));
+const { loadManifest } = require(path.join(paths.catalogServiceDir(), 'src', 'manifest'));
 const { PlaybackSupervisor } = require('./supervisor');
 const { LanServer } = require('./lanserver');
 const { PlatformAuthService } = require('./platform-auth');
 const { CoverService, fetchNeteaseCover } = require('./covers');
 const { UserState } = require('./state');
-const { LyricsService, parseLrc } = require('./lyrics');
+const { parseLrc } = require('./lyrics');
+const { LocalLyrics } = require('./local-lyrics');
+const { LyricsSources } = require('./lyrics-sources');
+const { LocalAudioBindings, identity: localAudioIdentity } = require('./local-audio-bindings');
+const { LocalMvBindings, identity: localMvIdentity } = require('./local-mv-bindings');
+const recoveryNoticeIds = new Set();
 const { writeAssFile } = require('./ass-lyrics');
 const { DownloadManager } = require('./downloads');
 const separator = require('./separator');
+const { createVideoVerifier, videoCheckUnknown, isInvalidCachedVideo, invalidateCachedVideo } = require('./video-integrity');
+const verifyCachedVideo = createVideoVerifier({ ffmpeg: separator.resolveFfmpeg(), mpvPath: resolveMpvPath() });
 const { repairDir, clearMarks } = require('./repair');
 const { isEncrypted, decryptInPlace, markPlain, isPlainMarked } = require('./tsdecrypt');
 const onlinePlatforms = require('@ktv/ktv-api/src/providers/platform-registry');
@@ -90,6 +99,20 @@ let statusTimer = null;
 let currentSong = null;
 let currentEntryId = null;
 let advancing = false;
+// Old asynchronous work must never act on a newly selected source.
+let playbackGeneration = 0;
+let scheduledPlayRequest = 0;
+function invalidatePlaybackPreparation() {
+  playbackGeneration++;
+  advancing = false;
+  supervisor?.setSong(null);
+}
+
+// Async native operations belong to the source and the player instance they started on.
+function capturePlaybackOwner(owner) {
+  const generation = playbackGeneration, song = currentSong;
+  return () => player === owner && playbackGeneration === generation && currentSong === song;
+}
 
 // 在线媒体任务去重表。
 //
@@ -108,11 +131,10 @@ let accompanimentSource = null;   // 分离出的伴奏文件（没有则为 nul
 let usingAccompaniment = false;   // 当前是否在播伴奏文件
 let separatingFor = null;        // 正在分离的源（同一时刻只允许一个）
 // 正在切原伴唱片源。切换期间 mpv 的 EOF 不能当成"唱完"（见 switchSource）
-let switchingSource = false;
-let endedDuringSwitch = false;
+let sourceSwitch = null;
 let separatePending = null;      // 分离期间又来了请求：记下来，等这轮结束再跑
 let catalogUpdating = false;     // 曲库更新中（防止并发触发）
-/** @type {LyricsService|null} */ let lyrics = null;
+/** @type {LocalLyrics|null} */ let lyrics = null;
 
 function hwndFromBuffer(buf) {
   return process.arch === 'x64' ? buf.readBigUInt64LE(0) : BigInt(buf.readUInt32LE(0));
@@ -198,12 +220,13 @@ function buildPlayer() {
   // 比原片短 4~7 秒），mpv 会**立刻 EOF** —— 那不是"唱完了"，绝不能顺手切下一首。
   // 用户看到的现象就是"点一下伴唱，歌被切走了"。
   p.on('ended', () => {
-    if (switchingSource) { endedDuringSwitch = true; return; }
+    if (p !== player) return;
+    if (sourceSwitch?.current()) { sourceSwitch.ended = true; return; }
     onSongFinished('ended');
   });
-  p.on('status', (st) => supervisor && supervisor.onStatus(st));
-  p.on('error', (st) => supervisor && supervisor.onFailure(st.reason || 'libvlc-error'));
-  p.on('stalled', (st) => supervisor && supervisor.onFailure(st.reason || 'stalled'));
+  p.on('status', (st) => p === player && supervisor && supervisor.onStatus(st));
+  p.on('error', (st) => p === player && supervisor && supervisor.onFailure(st.reason || 'libvlc-error'));
+  p.on('stalled', (st) => p === player && supervisor && supervisor.onFailure(st.reason || 'stalled'));
   return p;
 }
 
@@ -221,25 +244,27 @@ async function recreatePlayer() {
   } catch { /* 旧实例已不可用 */ }
 
   player = buildPlayer();
-  if (supervisor) supervisor.player = player;
+  const owner = player, current = capturePlaybackOwner(owner);
+  if (supervisor) supervisor.player = owner;
   try { old.dispose(); } catch { /* 忽略 */ }
 
   if (resumePath) {
     try {
-      player.load(resumePath, { accomp: currentSong?.accomp ?? 0, isStream: /^https?:/i.test(resumePath) });
-      if (wasPlaying) player.play();
+      owner.load(resumePath, { accomp: currentSong?.accomp ?? 0, isStream: /^https?:/i.test(resumePath) });
+      if (wasPlaying) owner.play();
       if (resumeAt > 1000) {
         const deadline = Date.now() + 15000;
-        while (Date.now() < deadline && player.currentTime() < 200) await sleep(200);
-        player.seek(resumeAt);
+        while (current() && Date.now() < deadline && owner.currentTime() < 200) await sleep(200);
+        if (!current()) return false;
+        owner.seek(resumeAt);
       }
       // 播放器实例是新的，画面歌词要重新挂一次（老的跟着旧实例一起没了）
-      if (currentSong && lyrics) {
-        applyVideoLyrics(currentSong.id, lyrics.readWordsCache(currentSong.id), lyrics.readCache(currentSong.id));
+      if (current() && currentSong && lyrics) {
+        refreshVideoLyrics();
       }
-    } catch (e) { console.warn('[player] 重建后恢复播放失败:', e.message); }
+    } catch (e) { if (current()) console.warn('[player] 重建后恢复播放失败:', e.message); }
   }
-  return true;
+  return current();
 }
 
 /**
@@ -296,7 +321,10 @@ function startPlayer() {
   // 先建监管器（buildPlayer 注册事件时会用到它），再建播放器
   supervisor = new PlaybackSupervisor({
     player: null,
-    resolveUrl: (song) => ktvApi.resolvePlayUrl(song),
+    resolveUrl: (song) => {
+      if (song.platform) throw new Error('平台直流中断，无法确认原曲续播地址；请重新选择有权播放的片源。');
+      return ktvApi.resolvePlayUrl(song);
+    },
     notify: (n) => notify(n.text, n.kind === 'ok' ? 'ok' : 'warn'),
   });
   player = buildPlayer();
@@ -419,15 +447,49 @@ function needCatalog() {
  * 但 ASS **字幕**原生支持 \k 卡拉OK标签，播放器会自己逐字扫色。
  * 没有逐字数据 / 内核不支持 / 用户关了画面歌词时，回退到逐行 OSD。
  */
+let lyricSources = null;
+let lastLyrics = null, lyricLoadVersion = 0;
+async function readSongLyrics(song, options = {}) {
+  const id = String(song?.id || '');
+  const playStatus = player?.getStatus?.() || {};
+  const mediaPath = playStatus.filePath;
+  let withText = { ...song, durationMs: Number(playStatus.length || playStatus.duration || 0) || Number(song.duration || 0) * 1000 };
+  if (song.hasLyrics && catalog?.ready && !song.platform) {
+    try { const detail = await catalog.songById(id, true); withText = { ...withText, lyrics: detail?.lyrics }; } catch {}
+  }
+  return lyrics.get(withText, { mediaPath, ...options });
+}
+async function loadSongLyrics(song, options = {}) {
+  const id = String(song?.id || '');
+  if (!id || !lyrics || String(currentSong?.id) !== id) return { ok: false, error: '曲目已切换' };
+  const owner = currentSong, gen = playbackGeneration;
+  const loadVersion = ++lyricLoadVersion;
+  const result = await readSongLyrics(song, options);
+  if (loadVersion !== lyricLoadVersion || currentSong !== owner || gen !== playbackGeneration) return { ok: false, error: '歌词请求已更新' };
+  lastLyrics = { id, result };
+  const rendered = await applyVideoLyrics(id, result.words, result.lrc, result.lines);
+  return { ...result, rendered };
+}
+function refreshVideoLyrics() {
+  if (!currentSong) return;
+  if (lastLyrics && lastLyrics.id === String(currentSong.id)) {
+    applyVideoLyrics(currentSong.id, lastLyrics.result.words, lastLyrics.result.lrc, lastLyrics.result.lines);
+  } else loadSongLyrics(currentSong).catch(() => {});
+}
+let assRenderVersion = 0;
 let assLyricsActive = false;   // 当前是否挂着逐字 ASS 字幕（决定 OSD 要不要让位）
 
-function applyVideoLyrics(songId, words, lrc) {
-  if (!player || !lyrics) return;
+async function applyVideoLyrics(songId, words, lrc, timedLines) {
+  if (!player || !lyrics || String(currentSong?.id) !== String(songId)) return;
   const st = (state && state.getSettings()) || {};
+  const renderVersion = ++assRenderVersion;
   const on = st.lyricsOnVideo !== false;
   // 有逐字数据就用逐字（能逐字上色），没有就退回逐行 LRC —— 两条路都编成 ASS，
   // 这样"居中 + 滚动"对两种歌词都生效。
-  let lines = (Array.isArray(words) && words.length) ? words : parseLrc(lrc);
+  const byTime=new Map((Array.isArray(words)?words:[]).map(w=>[w.time,w.words]));
+  let lines=Array.isArray(timedLines)&&timedLines.length?timedLines.map(line=>({...line,
+    text:line.text+(line.translation?' / '+line.translation:''),words:byTime.get(line.time)||null
+  })):(Array.isArray(words)&&words.length?words:parseLrc(lrc));
   const offset = Number(st.lyricsOffsetMs) || 0;
   if (offset && lines.length) {
     lines = lines.map((line) => ({
@@ -441,8 +503,8 @@ function applyVideoLyrics(songId, words, lrc) {
   const usable = on && lines.length > 0 && player.supportsAssLyrics?.();
   if (!usable) {
     assLyricsActive = false;
-    try { player.setSubtitleFile?.(null); } catch { /* 忽略 */ }
-    return;
+    try { await player.setSubtitleFile?.(null); } catch { /* 忽略 */ }
+    return false;
   }
   try {
     const file = writeAssFile(path.join(paths.P.dataRoot, 'lyrics'), songId, lines, {
@@ -450,13 +512,16 @@ function applyVideoLyrics(songId, words, lrc) {
       slideMs: st.lyricsScroll === false ? 0 : undefined,
     });
     if (!file) { assLyricsActive = false; return; }
-    player.setSubtitleFile(file);
-    assLyricsActive = true;
+    const attached = await player.setSubtitleFile(file);
+    if (renderVersion !== assRenderVersion || String(currentSong?.id) !== String(songId)) return false;
+    assLyricsActive = attached !== false;
     // 让 OSD 那条让位，否则和 ASS 字幕重叠成两行
-    try { player.setVideoText(''); } catch { /* 忽略 */ }
+    if (assLyricsActive) try { player.setVideoText(''); } catch { /* 忽略 */ }
+    return assLyricsActive;
   } catch (e) {
-    assLyricsActive = false;
-    console.warn('[lyrics] 生成 ASS 字幕失败:', e.message);
+    if (renderVersion === assRenderVersion) assLyricsActive = false;
+    console.warn('[lyrics] 生成或挂载 ASS 字幕失败:', e.message);
+    return false;
   }
 }
 
@@ -490,7 +555,7 @@ function pushDownload(task) {
 
 async function songFromEntry(entry) {
   try {
-    if (catalog && catalog.ready) {
+    if (!entry.platform && !entry.online && catalog && catalog.ready) {
       const s = await catalog.songById(entry.songId);
       if (s) return s;
     }
@@ -596,25 +661,27 @@ async function autoSeparate(source, song) {
  *
  * @returns {Promise<boolean>} true = 已经切好了；false = 需要回退到"换文件"
  */
-async function tryHotSwitchVocal(mode) {
-  if (!player || typeof player.attachAccompaniment !== 'function' || !accompanimentSource) return false;
+async function tryHotSwitchVocal(mode, owner, current) {
+  if (!owner || !current() || typeof owner.attachAccompaniment !== 'function' || !accompanimentSource) return false;
   try {
-    if (!player.hasAccompanimentTrack?.()) await player.attachAccompaniment(accompanimentSource);
-    if (!player.hasAccompanimentTrack?.()) return false;
-    player.setVocalMode(mode);
+    if (!owner.hasAccompanimentTrack?.()) await owner.attachAccompaniment(accompanimentSource);
+    if (!current() || !owner.hasAccompanimentTrack?.()) return false;
+    owner.setVocalMode(mode);
     usingAccompaniment = mode === 'accompaniment';
     return true;
   } catch { return false; }
 }
 /** 切换到指定片源并把播放位置接上（老路径，libVLC 回退用）。 */
-async function switchSource(target, asAccompaniment) {
-  const pos = player.currentTime();
-  const wasPlaying = player.isPlayingNow();
+async function switchSource(target, asAccompaniment, owner, current) {
+  if (!current()) return false;
+  const pos = owner.currentTime();
+  const wasPlaying = owner.isPlayingNow();
   usingAccompaniment = asAccompaniment;
-  switchingSource = true;
-  endedDuringSwitch = false;
+  const operation = { current, ended: false };
+  sourceSwitch = operation;
+  const ownsSwitch = () => current() && sourceSwitch === operation;
   try {
-    player.load(target, {
+    owner.load(target, {
       accomp: currentSong?.accomp ?? 0,
       isStream: /^https?:/i.test(target),
       // 目标是我们自己分离出来的伴奏文件时，强制立体声
@@ -622,33 +689,35 @@ async function switchSource(target, asAccompaniment) {
       // 同一首歌换文件：画面歌词要留着，别被 loadfile 清掉
       keepSubtitles: true,
     });
-    if (wasPlaying) player.play();
+    if (wasPlaying) owner.play();
     if (pos > 1000) {
       // ⚠️ 必须等新片源**真正就绪**再 seek。
       // load() 之后播放器报的 time-pos 还是上一首的值，老代码的
       // "等 currentTime > 200"会立刻通过，seek 落在正在被替换的旧播放项上 ——
       // 用户看到的是"点伴唱之后从头开始播"。
-      if (typeof player.waitForLoaded === 'function') await player.waitForLoaded(15000);
+      if (typeof owner.waitForLoaded === 'function') await owner.waitForLoaded(15000);
       else {
         const deadline = Date.now() + 15000;
-        while (Date.now() < deadline && player.currentTime() < 200) await sleep(200);
+        while (ownsSwitch() && Date.now() < deadline && owner.currentTime() < 200) await sleep(200);
       }
+      if (!ownsSwitch()) return false;
       // ⚠️ 目标片源可能比当前这首短。直接 seek 到超过时长的地方，mpv 会立刻 EOF，
       // 上层收到 ended 就把歌切走了（"点伴唱怎么给我切歌了"）。
       // 所以按目标时长夹一下，最多只丢最后半秒。
       let dur = 0;
-      try { dur = Number(player.getStatus().duration) || 0; } catch { /* 忽略 */ }
-      player.seek(Math.max(0, dur > 1000 ? Math.min(pos, dur - 500) : pos));
+      try { dur = Number(owner.getStatus().duration) || 0; } catch { /* 忽略 */ }
+      owner.seek(Math.max(0, dur > 1000 ? Math.min(pos, dur - 500) : pos));
     }
-    return true;
+    return ownsSwitch();
   } finally {
-    switchingSource = false;
-    // 切换期间吞掉的 EOF 要复核：真唱完了就补一次收尾，别让队列卡死
-    if (endedDuringSwitch) {
-      endedDuringSwitch = false;
-      let ended = false;
-      try { ended = player.getStatus().stateName === 'Ended'; } catch { /* 忽略 */ }
-      if (ended) onSongFinished('ended');
+    if (sourceSwitch === operation) {
+      sourceSwitch = null;
+      // 切换期间吞掉的 EOF 只属于该曲目/实例。新曲目的 EOF 直接交给队列。
+      if (current() && operation.ended) {
+        let ended = false;
+        try { ended = owner.getStatus().stateName === 'Ended'; } catch { /* 忽略 */ }
+        if (ended) onSongFinished('ended');
+      }
     }
   }
 }
@@ -699,9 +768,10 @@ async function ensureDecrypted(filePath) {
   }
 }
 function normalizeOnlineSong(item) {
-  const id = String(item.id || '').startsWith('online:')
-    ? String(item.id)
-    : `online:${item.platform}:${item.id}`;
+  const prefix = 'online:' + item.platform + ':';
+  const raw = String(item.platformId || item.id || '');
+  const platformId = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+  const id = prefix + platformId;
   return {
     id,
     name: item.title || item.name || '在线歌曲',
@@ -713,7 +783,7 @@ function normalizeOnlineSong(item) {
     accomp: 0,
     playSource: 'online',
     platform: item.platform,
-    platformId: item.id,
+    platformId,
     mvId: item.mvId || null,
     cover: item.cover || '',
     duration: Number(item.duration || 0),
@@ -721,30 +791,21 @@ function normalizeOnlineSong(item) {
   };
 }
 
-function normalizeOnlineTitle(text) {
-  return String(text || '').toLowerCase().replace(/[\s()[\]【】（）_-]/g, '');
-}
-
-async function resolveNeteaseMvFallback(song, quality = 'auto') {
-  const keyword = [song.name || song.title, song.singer || song.artist].filter(Boolean).join(' ');
-  if (!keyword) return { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: '没有可用于搜索 MV 的歌名' };
-  const search = await onlinePlatforms.searchPlatform('netease', keyword, { page: 1, pageSize: 8, onlyMv: true }, {});
-  if (!search.ok || !search.songs?.length) return { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: '没有找到可播放的 MV' };
-  const target = normalizeOnlineTitle(song.name || song.title);
-  const exact = search.songs.find((x) => normalizeOnlineTitle(x.title) === target);
-  const loose = search.songs.find((x) => normalizeOnlineTitle(x.title).includes(target) || target.includes(normalizeOnlineTitle(x.title)));
-  const match = exact || loose || search.songs[0];
-  if (!match?.mvId) return { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: '没有找到可播放的 MV' };
-  const r = await onlinePlatforms.resolveMv(match.mvId, 'netease', { quality }, {});
-  return r.ok ? { ...r, fallbackPlatform: 'netease' } : r;
-}
-
 function safeOnlineId(value) {
   return String(value || 'song').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
 }
 
+function exactSourceError() {
+  return { ok: false, reason: 'NO_EXACT_SOURCE', message: '没有当前版本的网易云 MV 或已绑定音频。可右键此曲绑定你有权播放的本地音频，不会替播其他歌曲。' };
+}
+
+function onlineCacheBase(song) {
+  // Separate potentially cross-matched legacy files without deleting any user media.
+  if (song.platform === 'netease') return 'online-v2-netease-' + safeOnlineId(song.platformId) + '-mv' + safeOnlineId(song.mvId);
+  return 'online-' + safeOnlineId(song.platform) + '-' + safeOnlineId(song.platformId || song.id);
+}
 function onlineCacheCandidates(song) {
-  const base = `online-${safeOnlineId(song.platform)}-${safeOnlineId(song.platformId || song.id)}`;
+  const base = onlineCacheBase(song);
   return [
     { kind: 'mv', path: path.join(MEDIA_ROOT, base + '-mv.mp4') },
     { kind: 'audio', path: path.join(MEDIA_ROOT, base + '-audio.mp3') },
@@ -766,7 +827,7 @@ function writeOnlineCacheMeta(filePath, song, resolved, kind) {
   try {
     fs.writeFileSync(onlineCacheMetaPath(filePath), JSON.stringify({
       songId: song.id, platform: song.platform, sourcePlatform: resolved?.fallbackPlatform || resolved?.sourcePlatform || song.platform,
-      source: resolved?.source || '', kind, savedAt: Date.now(),
+      platformId: song.platformId, mvId: song.mvId, source: resolved?.source || '', kind, savedAt: Date.now(),
     }, null, 2), 'utf8');
   } catch { /* 元数据失败不影响播放 */ }
 }
@@ -783,14 +844,23 @@ function purgeLegacyQqFallbackCaches() {
 }
 
 function findOnlineCache(song) {
+  if (song.platform === 'netease' && !song.mvId) return new LocalAudioBindings(path.join(paths.stateDir(), 'local-audio-bindings.json')).find(song);
   for (const item of onlineCacheCandidates(song)) {
     try {
-      if (fs.statSync(item.path).size <= 0) continue;
+      const stat = fs.statSync(item.path);
+      if (!stat.isFile() || stat.size <= 0) continue;
       const meta = readOnlineCacheMeta(item.path);
+      if (song.platform === 'netease' && (item.kind !== 'mv' || !song.mvId || !meta ||
+          meta.sourcePlatform !== 'netease' || meta.platformId !== song.platformId || meta.mvId !== song.mvId || meta.songId !== song.id)) continue;
       // 旧版本把“QQ 抓流失败后的网易回退 MP4”缓存成了 online-qq-*.mp4。
       // 这种文件不能再当成 QQ 原生 MV 使用，否则会一直播网易。
       if (song.platform === 'qq' && /\.mp4$/i.test(item.path) && (!meta || meta.sourcePlatform !== 'qq')) continue;
-      return item;
+      // Invalid files are deliberately returned as a distinct blocked entry:
+      // callers may ignore local playback without triggering an automatic re-fetch.
+      const managed = item.kind === 'mv' && !!meta && meta.songId === song.id &&
+        meta.sourcePlatform === song.platform && String(meta.platformId) === String(song.platformId) &&
+        String(meta.mvId) === String(song.mvId);
+      return { ...item, managed, invalid: managed && isInvalidCachedVideo(item.path) };
     } catch { /* 不存在 */ }
   }
   return null;
@@ -811,24 +881,42 @@ async function downloadOnlineMedia(song, resolved, kind) {
   }
   const extFromUrl = (() => { try { const e = path.extname(new URL(resolved.url).pathname).toLowerCase(); return e && e.length <= 6 ? e : ''; } catch { return ''; } })();
   const ext = extFromUrl || (kind === 'mv' ? '.mp4' : '.mp3');
-  const base = `online-${safeOnlineId(song.platform)}-${safeOnlineId(song.platformId || song.id)}-${kind}`;
+  const base = onlineCacheBase(song) + '-' + kind;
   const filename = base + ext;
   const finalPath = path.join(MEDIA_ROOT, filename);
   const partPath = finalPath + '.part';
   try {
-    if (fs.statSync(finalPath).size > 0) {
-      updateOnlineTask(song, { phase: 'done', percent: 100, filename, kind, cached: true, error: '' });
+    if (fs.statSync(finalPath).size > 0 && (song.platform !== 'netease' || findOnlineCache(song)?.path === finalPath)) {
+      let unverified = false;
+      if (kind === 'mv' && ext === '.mp4') {
+        if (isInvalidCachedVideo(finalPath)) return { ok:false, reason:'CACHE_INVALID', message:'该首坏缓存已失效，原文件保留。' };
+        const checked = await verifyCachedVideo(finalPath);
+        unverified = !checked.ok && videoCheckUnknown(checked);
+        if (!checked.ok && !unverified) {
+          updateOnlineTask(song, { phase: 'failed', filename, kind, cached: false, error: checked.message });
+          return checked;
+        }
+      }
+      updateOnlineTask(song, { phase: unverified ? 'unverified' : 'done', percent: 100, filename, kind, cached: true, error: '' });
       if (!fs.existsSync(onlineCacheMetaPath(finalPath))) writeOnlineCacheMeta(finalPath, song, resolved, kind);
       return { ok: true, path: finalPath, filename, kind };
     }
   } catch { /* 下载 */ }
   fs.mkdirSync(MEDIA_ROOT, { recursive: true });
-  try { fs.rmSync(partPath, { force: true }); } catch { /* 忽略旧残留 */ }
+  if (fs.existsSync(finalPath) || fs.existsSync(partPath)) {
+    const error = '发现未验收或已有缓存，已保留原文件，不自动覆盖。';
+    updateOnlineTask(song, { phase: 'failed', filename, kind, cached: false, error });
+    return { ok: false, reason: 'CACHE_CONFLICT', message: error };
+  }
   updateOnlineTask(song, { phase: 'downloading', filename, kind, received: 0, total: 0, percent: 0, error: '' });
   win?.webContents?.send('downloads:progress', { filename, name: song.name || filename, state: 'downloading', received: 0, total: 0 });
   let received = 0;
   let total = 0;
+  let partOwned = false;
   try {
+    const reservation = await fs.promises.open(partPath, 'wx');
+    partOwned = true;
+    await reservation.close();
     const cookie = platformAuth ? await platformAuth.getCookieHeader(song.platform) : '';
     const res = await fetch(resolved.url, { headers: mediaHeaders(song.platform, cookie), signal: AbortSignal.timeout(180000) });
     if (!res.ok || !res.body) throw new Error('缓存下载失败 HTTP ' + res.status);
@@ -840,14 +928,36 @@ async function downloadOnlineMedia(song, resolved, kind) {
       updateOnlineTask(song, { phase: 'downloading', filename, kind, received, total, percent, error: '' });
       win?.webContents?.send('downloads:progress', { filename, name: song.name || filename, state: 'downloading', received, total });
     });
-    await pipeline(body, fs.createWriteStream(partPath));
-    fs.renameSync(partPath, finalPath);
+    await pipeline(body, fs.createWriteStream(partPath, { flags: 'r+' }));
+    if (!received || (total > 0 && received !== total)) throw new Error('缓存长度不符');
+    let unverified = false;
+    if (kind === 'mv' && ext === '.mp4') {
+      const checked = await verifyCachedVideo(partPath);
+      // An unavailable/expired checker is not proof of corruption. Only a
+      // length-verified, otherwise-complete transfer can be accepted as unknown.
+      unverified = total > 0 && received === total && !checked.ok && videoCheckUnknown(checked);
+      if (!checked.ok && !unverified) {
+        updateOnlineTask(song, { phase: 'failed', filename, kind, cached: false, error: checked.message });
+        // Leave damaged bytes as incomplete; they are never published.
+        return checked;
+      }
+    }
+    if (fs.existsSync(finalPath)) return { ok: false, reason: 'CACHE_CONFLICT', message: '目标已存在，保留待检查的缓存。' };
+    try {
+      // Publish without ever replacing an independently-created destination.
+      fs.linkSync(partPath, finalPath);
+    } catch (e) {
+      const error = '缓存未能安全发布（原文件已保留）：' + e.code;
+      updateOnlineTask(song, { phase: 'failed', filename, kind, cached: false, error });
+      return { ok: false, reason: 'CACHE_CONFLICT', message: error };
+    }
+    try { fs.unlinkSync(partPath); } catch { /* 完整缓存已安全发布，保留多余硬链接 */ }
     writeOnlineCacheMeta(finalPath, song, resolved, kind);
-    updateOnlineTask(song, { phase: 'done', filename, kind, received, total: total || received, percent: 100, cached: true, error: '' });
+    updateOnlineTask(song, { phase: unverified ? 'unverified' : 'done', filename, kind, received, total: total || received, percent: 100, cached: true, error: '' });
     win?.webContents?.send('downloads:progress', { filename, name: song.name || filename, state: 'done', received, total: total || received });
     return { ok: true, path: finalPath, filename, kind };
   } catch (e) {
-    try { fs.rmSync(partPath, { force: true }); } catch { /* 清理失败不影响原错误 */ }
+    try { if (partOwned) fs.rmSync(partPath, { force: true }); } catch { /* 清理失败不影响原错误 */ }
     updateOnlineTask(song, { phase: 'failed', filename, kind, received, total, error: e.message });
     win?.webContents?.send('downloads:progress', { filename, name: song.name || filename, state: 'failed', received, total, error: e.message });
     throw e;
@@ -942,21 +1052,10 @@ async function resolveQqMvViaWeb(mvId, quality = 'auto') {
     try { qqSession.webRequest.onBeforeRequest(null); } catch { /* 忽略 */ }
     if (!loginWin.isDestroyed()) loginWin.destroy();
   }
-}async function resolveKuwoAudioFallback(song) {
-  const keyword = [song.name || song.title, song.singer || song.artist].filter(Boolean).join(' ');
-  if (!keyword) return { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: '没有可用于搜索音频的歌名' };
-  const search = await onlinePlatforms.searchPlatform('kuwo', keyword, { page: 1, pageSize: 8 }, {});
-  if (!search.ok || !search.songs?.length) return { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: '没有找到可播放的音频' };
-  const target = normalizeOnlineTitle(song.name || song.title);
-  const exact = search.songs.find((x) => normalizeOnlineTitle(x.title) === target);
-  const loose = search.songs.find((x) => normalizeOnlineTitle(x.title).includes(target) || target.includes(normalizeOnlineTitle(x.title)));
-  const match = exact || loose || search.songs[0];
-  const r = await onlinePlatforms.resolveAudio(match.id, 'kuwo', {}, {});
-  return r.ok ? { ...r, fallbackPlatform: 'kuwo' } : r;
 }
 
 function onlineJobKey(song) {
-  return safeOnlineId(song.platform) + ':' + safeOnlineId(song.platformId || song.id);
+  return JSON.stringify([song.platform, song.platformId || song.id, song.mvId || '']);
 }
 
 function onlineTaskSnapshot() {
@@ -1017,29 +1116,17 @@ async function resolveOnlineResource(song, opts = {}) {
     if (song.platform === 'qq') {
       if (opts.announce) notify('正在解析 QQ 音乐 MV…', 'ok');
       r = await resolveQqMvViaWeb(song.mvId, quality);
-      // QQ 官方 MV API 现在返回的 host+vkey 已失效（实测 403），
-      // 网页也抓不到时不要再走它多等一轮超时，直接回退网易云。
-      if (!r?.ok) {
-        const fallback = await resolveNeteaseMvFallback(song, quality);
-        if (fallback.ok) { r = fallback; kind = 'mv'; }
-        else return r;
-      }
+      if (!r?.ok) return r || { ok: false, error: '该平台未返回指定 MV。' };
     } else {
       r = await onlinePlatforms.resolveMv(song.mvId, song.platform, { quality }, ctx);
     }
     if (r.ok) kind = 'mv';
     else if (r.reason === 'AUTH_REQUIRED' || r.reason === 'AUTH_EXPIRED') return r;
-    else if (song.platform !== 'netease' && song.platform !== 'qq') {
-      const fallback = await resolveNeteaseMvFallback(song, quality);
-      if (fallback.ok) { r = fallback; kind = 'mv'; }
-    }
+
   }
   if (!r?.ok) {
     if (song.mvId) return r || { ok: false, reason: 'NO_PLAYABLE_RESOURCE', error: 'MV 地址获取失败' };
-    if (song.platform === 'netease') {
-      const fallback = await resolveKuwoAudioFallback(song);
-      if (fallback.ok) { r = fallback; kind = 'audio'; }
-    }
+    if (song.platform === 'netease') return exactSourceError();
     if (!r?.ok) {
       r = await onlinePlatforms.resolveAudio(song.platformId || song.id, song.platform, {}, ctx);
       kind = 'audio';
@@ -1059,6 +1146,13 @@ function resolveOnlineResourceCached(song, opts = {}) {
 async function prefetchOnlineItem(song) {
   const cached = findOnlineCache(song);
   if (cached) {
+    if (cached.kind === 'mv') {
+      const checked = await verifyCachedVideo(cached.path);
+      if (!checked.ok) {
+        updateOnlineTask(song, { phase: 'failed', cached: false, error: checked.message });
+        return checked;
+      }
+    }
     updateOnlineTask(song, { phase: 'done', percent: 100, kind: cached.kind, cached: true, error: '' });
     return { ok: true, cached: true, path: cached.path, kind: cached.kind };
   }
@@ -1111,85 +1205,193 @@ function prefetchOnlineQueue() {
  * 在线播放。
  *
  * 关键时序：
- *   1. 有本地缓存 -> 直接播本地；
- *   2. 没有缓存 -> 只等“取地址”这一步，立刻起播在线流；
- *   3. 整段缓存交给后台，绝不 await 下载完成。
+ *   1. 有本地缓存 -> 验收后播本地；失败保留原文件；
+ *   2. 缓存优先且已有在途缓存任务 -> 等任务完成，避免同时抢带宽；
+ *   3. 否则保留原来的合法直接播放入口。
  *
  * 这样首次播放响应快，第二次点同一首时缓存已经落盘；同时点歌入队会提前触发预缓存。
  */
-async function resolveOnlineAndPlay(song) {
-  try {
-    let cached = findOnlineCache(song);
-    let resolved = null;
-    let kind = cached?.kind || 'audio';
-    if (cached) {
-      updateOnlineTask(song, { phase: 'done', percent: 100, kind, cached: true, error: '' });
-    } else {
-      updateOnlineTask(song, { phase: 'resolving', percent: 0, error: '' });
-      const prepared = await resolveOnlineResourceCached(song, { announce: true });
-      if (!prepared.ok) {
-        const message = prepared.message || prepared.error || '在线地址解析失败';
-        updateOnlineTask(song, { phase: 'failed', error: message });
-        currentSong = null;
-        return { ...prepared, message };
-      }
-      resolved = prepared.resolved;
-      kind = prepared.kind;
-      // 解析完成后缓存可能已被后台预缓存任务写好，再查一次避免白白走流。
-      cached = findOnlineCache(song);
-      if (cached) kind = cached.kind;
-    }
-    const sourceUrl = cached ? cached.path : resolved.url;
-    const cachedFile = cached ? path.basename(cached.path) : null;
-    if (cached) {
-      updateOnlineTask(song, { phase: 'done', percent: 100, kind, cached: true, error: '' });
-    } else {
-      updateOnlineTask(song, { phase: isHlsUrl(resolved.url) ? 'hls' : 'streaming', percent: 0, kind, error: '' });
-    }
-    currentSong = {
-      ...song, name: song.name || '在线歌曲', playSource: 'online',
-      mediaKind: kind, cachedFile, quality: resolved?.quality || cached?.quality || null,
-    };
-    supervisor.setSong(currentSong);
-    const isStream = !cached;
-    player.load(sourceUrl, { accomp: 0, isStream });
-    player.play();
-    afterSourceReady(currentSong, sourceUrl, isStream);
-    if (!cached && resolved && !isHlsUrl(resolved.url) && state.getSettings().cacheBeforePlay !== false) {
-      cacheOnlineMedia(song, resolved, kind).catch((e) => {
-        notify('在线缓存失败，下次仍会重新获取：' + e.message, 'warn');
-      });
-    }
-    return {
-      ok: true, song: currentSong, source: 'online', url: sourceUrl,
-      quality: resolved?.quality, kind, cached: !!cached,
-    };
-  } catch (e) {
-    updateOnlineTask(song, { phase: 'failed', error: e.message || '播放失败' });
-    currentSong = null;
-    return { ok: false, message: e.message };
-  }
+async function recoverAuthorizedMv(song, current) {
+  // This recovery path can only read a file explicitly chosen by the user for
+  // this exact version. It does not query or download any remote assets.
+  const registry = new LocalMvBindings(path.join(paths.stateDir(), 'local-mv-bindings.json'));
+  const candidate = registry.find(song);
+  if (!candidate || !current()) return { ok:false };
+  const checked = await verifyCachedVideo(candidate.path, { current });
+  if (!current() || !checked.ok || registry.find(song)?.bindingSignature !== candidate.bindingSignature) return { ok:false };
+  return { ok:true, cached:candidate };
 }
 
-function waitForAdvanceIdle(timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + timeoutMs;
-    const tick = () => {
-      if (!advancing || Date.now() >= deadline) return resolve(!advancing);
-      setTimeout(tick, 100);
+// A cache preference is not an online availability requirement.
+// Wait briefly for an already-authorized background cache job, never start
+// a replacement download merely because a local cache is unhealthy.
+function waitForOnlineCache(job, current, timeoutMs = 5000) {
+  return new Promise(resolve => {
+    let done=false, timeout, poll;
+    const finish = result => {
+      if (done) return;
+      done=true;
+      clearTimeout(timeout);
+      clearInterval(poll);
+      resolve(result);
     };
-    tick();
+    if (!current()) return finish({ state:'superseded' });
+    Promise.resolve(job).then(value=>finish({state:'done',value}),error=>finish({state:'failed',error}));
+    timeout=setTimeout(()=>finish({state:'timeout'}),timeoutMs);
+    poll=setInterval(()=>{ if (!current()) finish({state:'superseded'}); },100);
   });
 }
 
-function scheduleOnlinePlayback({ skipCurrent = false } = {}) {
+async function resolveOnlineAndPlay(song, current = () => true, { direct = false } = {}) {
+  try {
+    let cached = findOnlineCache(song), resolved = null, resolvedKind = null;
+    const cacheFirst = state.getSettings().cacheBeforePlay !== false;
+    let skipCacheWrite = direct, recovered = false, unverified = false;
+    let cacheFallback = false, weakLocal = null;
+    if (direct && !cached?.userOwned) cached = null;
+
+    const dropCache = () => {
+      cached = null;
+      cacheFallback = true;
+      skipCacheWrite = true;
+    };
+    const recoverOrMiss = async () => {
+      const result = await recoverAuthorizedMv(song, current);
+      if (!current()) return;
+      if (result.ok) {
+        cached = result.cached;
+        recovered = true;
+        skipCacheWrite = true;
+      } else {
+        // The exact same online source remains eligible, just as if this
+        // cache had never existed. Do not download or overwrite that cache.
+        dropCache();
+      }
+    };
+    const assessCache = async () => {
+      if (cached?.invalid) await recoverOrMiss();
+      if (!current() || !cached || cached.kind !== 'mv' || recovered) return;
+      updateOnlineTask(song, { phase:'checking', percent:0, kind:'mv', cached:false, error:'' });
+      const checked = await verifyCachedVideo(cached.path, { current });
+      if (!current() || checked.ok) return;
+      if (videoCheckUnknown(checked)) {
+        // Not proof of corruption. Prefer the existing original online
+        // route; if unavailable, a complete identity-proven local file
+        // may still be attempted as an explicitly unverified last resort.
+        weakLocal = cached.managed && checked.signature ? {...cached,signature:checked.signature} : null;
+        dropCache();
+      } else if (checked.reason === 'CORRUPT_VIDEO') {
+        if (cached.managed) invalidateCachedVideo(cached.path, checked.signature);
+        await recoverOrMiss();
+      } else {
+        dropCache();
+      }
+    };
+    const considerPendingCache = async () => {
+      if (cached || direct || !cacheFirst || skipCacheWrite) return;
+      const job = onlineDownloadJobs.get(onlineJobKey(song));
+      if (job) {
+        const wait = await waitForOnlineCache(job, current);
+        if (!current()) return;
+        if (wait.state !== 'done' || wait.value?.ok === false) {
+          if (wait.state === 'done' && ['CORRUPT_VIDEO','CACHE_INVALID'].includes(wait.value?.reason))
+            await recoverOrMiss();
+          else dropCache();
+        } else {
+          cached = findOnlineCache(song);
+          if (!cached) dropCache();
+          else await assessCache();
+        }
+      }
+      if (!cached && !skipCacheWrite && onlineCacheCandidates(song).some(item=>fs.existsSync(item.path+'.part'))) dropCache();
+    };
+
+    await assessCache();
+    if (!current()) return {ok:false,reason:'SUPERSEDED'};
+    await considerPendingCache();
+    if (!current()) return {ok:false,reason:'SUPERSEDED'};
+
+    if (!cached) {
+      updateOnlineTask(song,{phase:'resolving',percent:0,error:'',cacheFallback});
+      const prepared = await resolveOnlineResourceCached(song, {announce:true});
+      if (!current()) return {ok:false,reason:'SUPERSEDED'};
+      if (!prepared?.ok) {
+        const message = prepared?.message || prepared?.error || '在线地址解析失败';
+        // A complete old cache with proof of track identity and no positive
+        // decoder corruption is not forbidden merely because checking timed out.
+        const candidate = weakLocal && findOnlineCache(song);
+        let unchanged = false;
+        try {
+          const st = candidate && fs.statSync(candidate.path);
+          unchanged = !!st && [st.size,st.mtimeMs,st.ctimeMs,st.ino].join(':') === weakLocal?.signature;
+        } catch {}
+        if (candidate && weakLocal && unchanged && candidate.path === weakLocal.path && !candidate.invalid && candidate.managed) {
+          cached = candidate;
+          unverified = true;
+          notify('原来源当前不可播放，将尝试尚未完全核验的本地缓存。','warn');
+        } else {
+          updateOnlineTask(song,{phase:'failed',error:message,cacheFallback});
+          currentSong=null;
+          return {...prepared,ok:false,message};
+        }
+      } else {
+        resolved=prepared.resolved;
+        resolvedKind=prepared.kind;
+        // A concurrent valid cache may finish while obtaining the existing
+        // exact source address. A previously rejected cache cannot re-enter.
+        if (!direct && !skipCacheWrite) {
+          cached = findOnlineCache(song);
+          await assessCache();
+          if (!current()) return {ok:false,reason:'SUPERSEDED'};
+          await considerPendingCache();
+          if (!current()) return {ok:false,reason:'SUPERSEDED'};
+        }
+      }
+    }
+    if (!cached && !resolved?.url) return {ok:false,reason:'NO_PLAYABLE_RESOURCE',message:'原来源未返回可播放地址'};
+    const mediaKind = cached?.kind || resolvedKind || 'audio';
+    const sourceUrl = cached ? cached.path : resolved.url;
+    const cachedFile = cached ? path.basename(cached.path) : null;
+    if (cached) {
+      updateOnlineTask(song,{phase:recovered?'local-replacement':(unverified?'unverified':'done'),percent:100,kind:mediaKind,cached:true,error:'',cacheFallback:false});
+    } else {
+      updateOnlineTask(song,{phase:isHlsUrl(resolved.url)?'hls':'streaming',percent:0,kind:mediaKind,cached:false,error:'',cacheFallback});
+    }
+    currentSong={...song,name:song.name || '在线歌曲',playSource:'online',
+      mediaKind,cachedFile,localReplacement:recovered,quality:resolved?.quality || cached?.quality || null};
+    supervisor.setSong(currentSong);
+    recoveryNoticeIds.delete(song.id);
+    const isStream=!cached;
+    player.load(sourceUrl,{accomp:0,isStream});
+    player.play();
+    afterSourceReady(currentSong,sourceUrl,isStream);
+    // Keep the existing normal cache behavior only for a genuinely new
+    // selection, never for an invalid, partial, failed or timed out cache.
+    if (!cached && !skipCacheWrite && resolved && !isHlsUrl(resolved.url) && cacheFirst) {
+      cacheOnlineMedia(song,resolved,mediaKind).catch(e=>notify('在线缓存失败：'+e.message,'warn'));
+    }
+    return {ok:true,song:currentSong,source:'online',url:sourceUrl,quality:resolved?.quality,kind:mediaKind,cached:!!cached,recovered,cacheFallback};
+  } catch(e) {
+    if (!current()) return {ok:false,reason:'SUPERSEDED'};
+    updateOnlineTask(song,{phase:'failed',error:e.message || '播放失败'});
+    currentSong=null;
+    return {ok:false,message:e.message};
+  }
+}
+
+function scheduleOnlinePlayback({ skipCurrent = false, entryId = null } = {}) {
+  const generation = playbackGeneration;
+  const request = skipCurrent ? ++scheduledPlayRequest : scheduledPlayRequest;
   setTimeout(async () => {
+    if (generation !== playbackGeneration || request !== scheduledPlayRequest) return;
     try {
-      await waitForAdvanceIdle();
+      if (skipCurrent && entryId &&
+          state.getQueue().find(e => e.status === 'waiting')?.entryId !== entryId) return;
       const st = player.getStatus();
       const busy = !!st.filePath && st.stateName !== 'Ended' && st.stateName !== 'Stopped';
-      if (skipCurrent && busy) await onSongFinished('skip');
-      else await playNextInQueue();
+      if (busy || advancing) {
+        if (skipCurrent) await onSongFinished('skip');
+      } else await playNextInQueue();
     } catch (e) {
       notify('在线播放启动失败：' + e.message, 'warn');
     }
@@ -1198,7 +1400,8 @@ function scheduleOnlinePlayback({ skipCurrent = false } = {}) {
 
 async function orderOnlineItem(item, opts = {}) {
   const song = normalizeOnlineSong(item || {});
-  if (!song.platform || !song.id) return { ok: false, message: '缺少在线曲目信息' };
+  if (song.platform === 'netease' && (!/^\d+$/.test(song.platformId) || (song.mvId ? !/^\d+$/.test(String(song.mvId)) : !findOnlineCache(song)))) return exactSourceError();
+  if (!song.platform || !song.platformId) return { ok: false, message: '缺少在线曲目信息' };
   const meta = onlinePlatforms.listPlatforms().find((p) => p.id === song.platform);
   const cookie = platformAuth ? await platformAuth.getCookieHeader(song.platform) : '';
   if (meta?.needsAuth && !cookie) {
@@ -1222,7 +1425,7 @@ async function orderOnlineItem(item, opts = {}) {
       const again = state.addToQueue(song, { next: true });
       updateOnlineTask(song, { phase: 'queued', percent: 0, error: '' });
       prefetchOnlineQueue();
-      scheduleOnlinePlayback({ skipCurrent: true });
+      scheduleOnlinePlayback({ skipCurrent: true, entryId: again.entry.entryId });
       return { ok: true, entry: again.entry, song, preparing: true, willPlay: true, moved: true };
     }
     return { ok: false, duplicate: true, song, message: `《${song.name}》正在播放，不能重复点` };
@@ -1235,7 +1438,7 @@ async function orderOnlineItem(item, opts = {}) {
   const st = player.getStatus();
   const busy = !!st.filePath && st.stateName !== 'Ended' && st.stateName !== 'Stopped';
   const shouldStart = opts.playNow || !busy;
-  if (shouldStart) scheduleOnlinePlayback({ skipCurrent: opts.playNow && busy });
+  if (shouldStart) scheduleOnlinePlayback({ skipCurrent: !!opts.playNow, entryId: r.entry.entryId });
   return {
     ok: true, entry: r.entry, song,
     startedImmediately: false,
@@ -1244,18 +1447,15 @@ async function orderOnlineItem(item, opts = {}) {
   };
 }
 
-async function resolveAndPlay(song) {
-  if (song.playSource === 'online' || song.platform) return resolveOnlineAndPlay(song);
+async function resolveAndPlay(song, current = () => true) {
+  if (song.playSource === 'online' || song.platform) return resolveOnlineAndPlay(song, current);
   let filePath = resolveLocalMedia(MEDIA_ROOT, song.filename);
   if (filePath) {
     const dec = await ensureDecrypted(filePath);
-    if (dec.suspect) {
-      // 旧缓存：早期版本把加密 TS 直接重封装过，容器合法但内容是密文 → 必须重下
-      notify(`《${song.name}》的旧缓存片源异常，正在重新下载…`, 'warn');
-      const got = await downloads.fetchNow(song, { force: true });
-      const again = got.ok ? resolveLocalMedia(MEDIA_ROOT, song.filename) : null;
-      if (again) filePath = again;
-      else notify('重新下载失败，将直接播放（画面可能有马赛克）', 'warn');
+    if (!current()) return { ok: false, reason: 'SUPERSEDED' };
+    if (!dec.ok || dec.suspect) {
+      return { ok: false, reason: 'CACHE_UNAVAILABLE', song,
+        message: `《${song.name}》本地文件未通过检查：${dec.error || '内容异常'}。请使用完整且有权播放的本地文件。` };
     }
     currentSong = { ...song, playSource: 'local' };
     supervisor.setSong(currentSong);
@@ -1273,6 +1473,7 @@ async function resolveAndPlay(song) {
   if (state.getSettings().cacheBeforePlay || needsDecryptBeforePlay(song)) {
     notify(`正在缓存《${song.name}》…`, 'ok');
     const got = await downloads.fetchNow(song);
+    if (!current()) return { ok: false, reason: 'SUPERSEDED' };
     const local = got.ok ? resolveLocalMedia(MEDIA_ROOT, song.filename) : null;
     if (local) {
       currentSong = { ...song, playSource: 'local' };
@@ -1283,12 +1484,13 @@ async function resolveAndPlay(song) {
       afterSourceReady(currentSong, local, false);
       return { ok: true, song: currentSong, source: 'local', filePath: local };
     }
-    notify(`《${song.name}》缓存失败，改为直接播放：${got.error || '未知原因'}`, 'warn');
-    // 落回在线直连
+    return { ok: false, reason: 'CACHE_UNAVAILABLE', song,
+      message: `《${song.name}》缓存失败，已停止播放：${got.error || '未找到完整文件'}。请检查缓存错误或使用完整且有权播放的本地文件。` };
   }
 
   try {
     const r = await ktvApi.resolvePlayUrl(song);
+    if (!current()) return { ok: false, reason: 'SUPERSEDED' };
     currentSong = { ...song, playSource: 'online', provider: r.provider, expiresAt: r.expiresAt };
     supervisor.setSong(currentSong);
     player.load(r.url, { accomp: song.accomp, isStream: true });
@@ -1298,6 +1500,7 @@ async function resolveAndPlay(song) {
     // 在线流这里不做分离：分离器只认本地文件，等缓存完成后再说
     return { ok: true, song: currentSong, source: 'online', url: r.url, provider: r.provider, expiresAt: r.expiresAt };
   } catch (err) {
+    if (!current()) return { ok: false, reason: 'SUPERSEDED' };
     currentSong = null;
     return {
       ok: false,
@@ -1378,6 +1581,7 @@ function prefetchQueue() {
  */
 async function orderSongById(songId, opts = {}) {
   const song = await needCatalog().songById(songId);
+  if (!song) return { ok: false, reason: 'NOT_FOUND', message: '找不到这首歌' };
   const r = state.addToQueue(song, opts);
   // 已在队列里就不再排一次，否则"已点"列表会出现重复条目
   if (r.duplicate) {
@@ -1425,31 +1629,43 @@ async function playNowById(songId) {
 /** 播放队列里的下一首。队列空则停止。 */
 async function playNextInQueue() {
   if (advancing) return { ok: false, reason: 'BUSY' };
+  const generation = ++playbackGeneration;
+  const current = () => generation === playbackGeneration;
   advancing = true;
+  supervisor?.setSong(null);
   try {
-    const entry = state.takeNext();
-    if (!entry) {
-      currentEntryId = null;
-      currentSong = null;
-      return { ok: false, reason: 'QUEUE_EMPTY' };
+    while (current()) {
+      const entry = state.takeNext();
+      if (!entry) {
+        currentEntryId = null;
+        currentSong = null;
+        return { ok: false, reason: 'QUEUE_EMPTY' };
+      }
+      currentEntryId = entry.entryId;
+      try {
+        const song = await songFromEntry(entry);
+        if (!current()) break;
+        const r = await resolveAndPlay(song, current);
+        if (!current()) break;
+        if (r.ok) return r;
+        if (!r.silent) notify(r.message || '曲目无法播放，已跳过：' + entry.name);
+      } catch (e) {
+        if (!current()) break;
+        notify('曲目无法播放，已跳过：' + entry.name + '（' + e.message + '）');
+      }
     }
-    currentEntryId = entry.entryId;
-    const song = await songFromEntry(entry);
-    const r = await resolveAndPlay(song);
-    if (!r.ok) {
-      notify(r.message || `《${song.name}》无法播放，已跳过`);
-      advancing = false;
-      return playNextInQueue();
-    }
-    return { ok: true, ...r };
+    return { ok: false, reason: 'SUPERSEDED' };
   } finally {
-    advancing = false;
+    if (current()) advancing = false;
   }
 }
 
 /** 一首结束（自然播完或切歌）后的收尾。 */
 async function onSongFinished(reason) {
-  if (currentSong) state.markPlayed(currentSong);
+  if (advancing) {
+    if (reason === 'ended') return { ok: false, reason: 'BUSY' };
+    invalidatePlaybackPreparation();
+  } else if (currentSong) state.markPlayed(currentSong);
   const r = await playNextInQueue();
   if (!r.ok && r.reason === 'QUEUE_EMPTY') {
     currentSong = null;
@@ -1474,27 +1690,40 @@ async function migrateCatalog() {
     return { ok: false, error: '目标目录和当前曲库目录相同' };
   }
   if (!fs.existsSync(oldDb)) return { ok: false, error: '当前曲库数据库不存在' };
+  const versionFile = path.join(currentDir, 'db_version.txt');
+  const targetVersion = path.join(newDir, 'db_version.txt');
+  if (fs.existsSync(newDb) || fs.existsSync(targetVersion)) {
+    return { ok: false, error: '目标已有曲库或版本文件，未覆盖。请选择空目录。' };
+  }
+  const report = (percent, detail) => {
+    try { win?.webContents?.send('catalog:progress', { phase: 'migrate', percent, detail }); }
+    catch { /* Closing the window must not roll back a successfully persisted move. */ }
+  };
   try {
     catalog.stop();
     fs.mkdirSync(newDir, { recursive: true });
-    win.webContents.send('catalog:progress', { phase: 'migrate', percent: 20, detail: '正在复制曲库数据库…' });
-    await fs.promises.copyFile(oldDb, newDb);
+    report(20, '正在复制曲库数据库…');
+    await fs.promises.copyFile(oldDb, newDb, fs.constants.COPYFILE_EXCL);
     const srcSize = fs.statSync(oldDb).size;
     const dstSize = fs.statSync(newDb).size;
     if (srcSize !== dstSize) throw new Error('复制后的曲库大小不一致');
-    win.webContents.send('catalog:progress', { phase: 'migrate', percent: 80, detail: '正在重启曲库服务…' });
-    state.updateSettings({ catalogDir: newDir });
+    report(80, '正在重启曲库服务…');
+    const hasVersion = fs.existsSync(versionFile);
+    if (hasVersion) fs.copyFileSync(versionFile, targetVersion, fs.constants.COPYFILE_EXCL);
     catalog = new CatalogService({ dbPath: newDb });
     await catalog.start();
+    state.updateSettings({ catalogDir: newDir });
+    if (!state.flush()) throw new Error('曲库位置未能保存，已保留原曲库。');
+    // Keep original files until both the metadata copy and new service startup have succeeded.
     try { fs.unlinkSync(oldDb) } catch { /* 旧文件删除失败时保留，不影响新库 */ }
-    const versionFile = path.join(currentDir, 'db_version.txt');
-    if (fs.existsSync(versionFile)) {
-      try { fs.copyFileSync(versionFile, path.join(newDir, 'db_version.txt')); fs.unlinkSync(versionFile) } catch { /* 忽略 */ }
+    if (hasVersion) {
+      try { fs.unlinkSync(versionFile) } catch { /* 保留旧版本标记 */ }
     }
-    win.webContents.send('catalog:progress', { phase: 'migrate', percent: 100, detail: '曲库迁移完成' });
+    report(100, '曲库迁移完成');
     return { ok: true, oldDir: currentDir, newDir };
   } catch (e) {
     try {
+      catalog?.stop();
       state.updateSettings({ catalogDir: currentDir === paths.catalogDir() ? null : currentDir });
       catalog = new CatalogService({ dbPath: oldDb });
       await catalog.start();
@@ -1522,7 +1751,11 @@ function registerIpc() {
   ipcMain.handle('library:mediaRoot', () => MEDIA_ROOT);
   ipcMain.handle('library:localFileSet', () => [...listLocalFilenames(MEDIA_ROOT)]);
 
-  ipcMain.handle('catalog:migrate', () => migrateCatalog());
+  ipcMain.handle('catalog:migrate', async () => {
+    if (catalogUpdating) return { ok: false, error: '曲库正在更新或迁移，请完成后再试' };
+    catalogUpdating = true;
+    try { return await migrateCatalog(); } finally { catalogUpdating = false; }
+  });
   ipcMain.handle('catalog:status', async () => {
     if (!catalog) return { ready: false, error: '曲库服务未启动' };
     if (!catalog.ready) return { ready: false, error: catalog.lastError || '曲库服务未就绪' };
@@ -1659,15 +1892,16 @@ function registerIpc() {
         assLyricsActive = false;
         try { player.setSubtitleFile?.(null); } catch { /* 忽略 */ }
       } else if (currentSong && lyrics) {
-        applyVideoLyrics(currentSong.id, lyrics.readWordsCache(currentSong.id), lyrics.readCache(currentSong.id));
+        refreshVideoLyrics();
       }
     }
 
     // 歌词位置（居中/底部）改了要重新生成 ASS 才生效
-    if ((patch.lyricsPos !== undefined && patch.lyricsPos !== before.lyricsPos
+    if ((patch.lyricsOffsetMs !== undefined && patch.lyricsOffsetMs !== before.lyricsOffsetMs
+         || patch.lyricsPos !== undefined && patch.lyricsPos !== before.lyricsPos
          || patch.lyricsScroll !== undefined && patch.lyricsScroll !== before.lyricsScroll)
         && currentSong && lyrics && state.getSettings().lyricsOnVideo !== false) {
-      applyVideoLyrics(currentSong.id, lyrics.readWordsCache(currentSong.id), lyrics.readCache(currentSong.id));
+      refreshVideoLyrics();
     }
 
     // 手机点歌的开关/端口改了要重启服务才生效
@@ -1683,28 +1917,23 @@ function registerIpc() {
   /** 查本地版本与远端版本（只读清单，不下载分片）。 */
   ipcMain.handle('catalog:checkUpdate', async () => {
     try {
-      const versionFile = path.join(CATALOG_DIR, 'db_version.txt');
+      const cfg = state.getSettings();
+      const versionFile = path.join(cfg.catalogDir || CATALOG_DIR, 'db_version.txt');
       let local = '';
       try { local = fs.readFileSync(versionFile, 'utf8').trim(); } catch { /* 还没装过 */ }
 
-      const cfg = state.getSettings();
       const src = (cfg.catalogSource || CATALOG_MANIFEST_URL).trim();
       const headers = {};
       if (cfg.catalogToken) headers.Authorization = 'Bearer ' + cfg.catalogToken;
-      // 本地目录：直接读 manifest.json
-      let m;
-      if (/^https?:\/\//i.test(src)) {
-        const res = await fetch(src, { redirect: "follow", headers, signal: AbortSignal.timeout(20000) });
-        if (!res.ok) return { ok: false, error: `清单请求失败 HTTP ${res.status}` };
-        m = await res.json();
-      } else {
-        m = JSON.parse(fs.readFileSync(path.join(src, 'manifest.json'), 'utf8'));
-      }
+      // 和下载安装使用相同的目录/文件/URL 解析、结构检查。
+      const m = await loadManifest(src, headers, AbortSignal.timeout(20000));
       return {
         ok: true,
         localVersion: local || null,
         remoteVersion: String(m.version || ""),
-        remoteSize: Number(m.original_size || 0),
+        remoteSize: m.originalSize,
+        compressedSize: m.compressedSize,
+        sourceIsOnline: /^https?:\/\//i.test(src),
         hasUpdate: !!m.version && m.version !== local,
       };
     } catch (e) { return { ok: false, error: e.message }; }
@@ -1722,7 +1951,7 @@ function registerIpc() {
       if (cfg.catalogToken) headers.Authorization = 'Bearer ' + cfg.catalogToken;
       const r = await catalogInstaller.installCatalog({
         manifestSource: src,
-        targetDir: CATALOG_DIR,
+        targetDir: cfg.catalogDir || CATALOG_DIR,
         headers,
         onProgress: (pr) => {
           if (win && !win.isDestroyed()) {
@@ -1775,11 +2004,45 @@ function registerIpc() {
    * 在线点播。MV 走网易云的 mp4 直链；纯歌走酷我的音频直链。
    * 播放的是在线流，不落缓存（缓存管线只认 KTV 曲库的 filename）。
    */
+  ipcMain.handle('online:bindLocalMv', async (_e, item) => {
+    const song = normalizeOnlineSong(item || {});
+    if (!localMvIdentity(song)) return {ok:false,error:'必须明确原曲目及其 MV 版本才可绑定'};
+    const selected = await dialog.showOpenDialog(win, {
+      title: '选择《' + song.name + '》同一 MV 版本且你有权播放的本地 MP4',
+      properties: ['openFile'],
+      filters: [{ name:'本地 MP4 视频', extensions:['mp4'] }]
+    });
+    if (selected.canceled || !selected.filePaths[0]) return {ok:false,canceled:true};
+    const registry = new LocalMvBindings(path.join(paths.stateDir(), 'local-mv-bindings.json'));
+    const result = await registry.bind(song, selected.filePaths[0], verifyCachedVideo);
+    if (result.ok) recoveryNoticeIds.delete(song.id);
+    return result;
+  });
+  ipcMain.handle('online:bindLocalAudio', async (_e, item) => {
+    const song = normalizeOnlineSong(item || {});
+    if (!localAudioIdentity(song)) return {ok:false,error:'该曲目不能绑定无 MV 的本地音频'};
+    const selected = await dialog.showOpenDialog(win, {
+      title: '为《' + song.name + '》— ' + song.singer + ' 选择同一录音的本地音频',
+      properties: ['openFile'],
+      filters: [{ name: '本地音频', extensions: ['mp3','m4a','flac','wav','aac','ogg','opus','wma'] }]
+    });
+    if (selected.canceled || !selected.filePaths[0]) return {ok:false,canceled:true};
+    return new LocalAudioBindings(path.join(paths.stateDir(), 'local-audio-bindings.json')).bind(song,selected.filePaths[0]);
+  });
   ipcMain.handle('online:play', async (_e, item = {}) => {
     if (!item || !item.platform) return { ok: false, error: '缺少曲目信息' };
+    if (currentEntryId) state.removeFromQueue(currentEntryId);
+    invalidatePlaybackPreparation();
     currentEntryId = null;
-    const r = await resolveOnlineAndPlay(normalizeOnlineSong(item));
-    return r.ok ? { ok: true, url: r.url, quality: r.quality, kind: r.kind } : r;
+    const generation = playbackGeneration;
+    const current = () => generation === playbackGeneration;
+    advancing = true;
+    try {
+      const r = await resolveOnlineAndPlay(normalizeOnlineSong(item), current, { direct:true });
+      return r.ok ? { ok: true, url: r.url, quality: r.quality, kind: r.kind } : r;
+    } finally {
+      if (current()) advancing = false;
+    }
   });
   // ── 歌词 ──
   /**
@@ -1789,22 +2052,127 @@ function registerIpc() {
   ipcMain.handle('lyrics:setVideoText', (_e, text) => {
     try {
       // 已经有逐字 ASS 字幕时不要再叠一条 OSD，否则画面上会出现两行歌词
-      player.setVideoText(assLyricsActive ? '' : text);
+      player.setVideoText(assLyricsActive || state.getSettings().lyricsOnVideo === false ? '' : text);
       return true;
     } catch { return false; }
   });
 
   ipcMain.handle('lyrics:get', async (_e, songId) => {
-    if (!lyrics) return { ok: false, error: "歌词服务未就绪" };
-    // 优先用当前曲目的信息；否则回曲库查
-    let song = currentSong && currentSong.id === songId ? currentSong : null;
-    if (!song && catalog && catalog.ready) {
-      try { song = await catalog.songById(songId); } catch { /* 忽略 */ }
+    if (!currentSong || String(currentSong.id) !== String(songId)) return { ok: false, error: '曲目已切换' };
+    return loadSongLyrics(currentSong);
+  });
+  // Each provider is explicitly configured in settings, and only receives a
+  // query for the active recording. Keys stay encrypted in the main process.
+  const withCurrentLyricsSong = () => {
+    if (!currentSong) return null;
+    const st = player?.getStatus?.() || {};
+    return { ...currentSong, durationMs: Number(st.length || st.duration || 0) || Number(currentSong.duration || 0) * 1000 };
+  };
+  const sourceOperation = async (fn) => {
+    if(!lyricSources) return {ok:false,error:'歌词来源未就绪'};
+    try{return {ok:true, ...await fn()}}catch(e){return {ok:false,error:e.message || '歌词来源操作失败'}}
+  };
+  ipcMain.handle('lyrics:sources:list', ()=>sourceOperation(()=>({ ...lyricSources.list(), songOffset: lyricSources.offset(currentSong?.id) })));
+  ipcMain.handle('lyrics:sources:configure', (_e,patch)=>sourceOperation(()=>lyricSources.configure(patch||{})));
+  ipcMain.handle('lyrics:sources:remove', (_e,id)=>sourceOperation(()=>lyricSources.remove(id)));
+  ipcMain.handle('lyrics:sources:addFolder', (_e,name)=>sourceOperation(async()=>{
+    if(win&&!win.isDestroyed()){win.show();win.focus()}
+    const r=await dialog.showOpenDialog(win,{title:'选择你有权读取的本地歌词目录（只搜索支持的本地同步歌词文件）',properties:['openDirectory']});
+    if(r.canceled||!r.filePaths[0]) return {ok:false,canceled:true};
+    await lyricSources.addFolder(r.filePaths[0],name);
+    return lyricSources.list();
+  }));
+  ipcMain.handle('lyrics:sources:addLibrary', (_e,config)=>sourceOperation(()=>{
+    lyricSources.addSubsonic(config||{});
+    return lyricSources.list();
+  }));
+  ipcMain.handle('lyrics:sources:addJellyfin', (_e,config)=>sourceOperation(()=>{
+    lyricSources.addJellyfin(config||{});
+    return lyricSources.list();
+  }));
+  // Every deliberate player search belongs to one playback generation.
+  const lyricOwner = expectedId => {
+    const owner=currentSong,generation=playbackGeneration;
+    if(!owner || (expectedId!==undefined && String(owner.id)!==String(expectedId)))return null;
+    return {song:withCurrentLyricsSong(), current:()=>currentSong===owner && playbackGeneration===generation};
+  };
+  const changedLyricsSong=()=>({ok:false,stale:true,error:'曲目已切换，请重新搜索'});
+  const showDiscovered = async (ctx, result) => {
+    if(!ctx.current())return changedLyricsSong();
+    const id=String(ctx.song.id);
+    ++lyricLoadVersion;
+    state.updateSettings({lyricsOnVideo:true});
+    lastLyrics={id,result};
+    const rendered=await applyVideoLyrics(id,result.words,result.lrc,result.lines);
+    return ctx.current()? {ok:true,applied:true,source:result.source,rendered}:changedLyricsSong();
+  };
+  ipcMain.handle('lyrics:discover', (_e,expectedId)=>sourceOperation(async()=>{
+    const ctx=lyricOwner(expectedId);
+    if(!ctx)return changedLyricsSong();
+    const local=await readSongLyrics(ctx.song,{allowSources:false});
+    if(!ctx.current())return changedLyricsSong();
+    if(local.ok)return showDiscovered(ctx,local);
+    const match=await lyricSources.findForClick(ctx.song);
+    if(!ctx.current())return changedLyricsSong();
+    const {result,...report}=match;
+    if(result?.ok){
+      const bound=await lyrics.bindResult(ctx.song,result,ctx.current);
+      if(!ctx.current())return changedLyricsSong();
+      if(bound.ok){
+        const adjusted=await readSongLyrics(ctx.song,{allowSources:false});
+        if(!ctx.current())return changedLyricsSong();
+        if(adjusted.ok)return showDiscovered(ctx,adjusted);
+      }
+      report.selectionError=bound.error||'候选已找到，但无法绑定，请手动选择';
     }
-    if (!song) return { ok: false, error: "找不到曲目" };
-    const r = await lyrics.get(song);
-    // 拿到逐字时间轴就编成 ASS 卡拉OK字幕挂到画面上（逐行时仍走 marquee/OSD）
-    if (r.ok) applyVideoLyrics(songId, r.words, r.lrc);
+    return {...report,applied:false};
+  }));
+  ipcMain.handle('lyrics:sources:search', (_e,query)=>sourceOperation(async()=>{
+    const input=typeof query==='string'?{query}:query||{};
+    const ctx=lyricOwner(input.songId);
+    if(!ctx)return changedLyricsSong();
+    const r=await lyricSources.search(ctx.song,{query:input.query,sourceId:input.sourceId,manual:true});
+    if(!ctx.current())return changedLyricsSong();
+    return r;
+  }));
+  ipcMain.handle('lyrics:sources:select', (_e,token,expectedId)=>sourceOperation(async()=>{
+    const ctx=lyricOwner(expectedId);
+    if(!ctx)return changedLyricsSong();
+    const result=await lyricSources.select(ctx.song,token);
+    if(!ctx.current())return changedLyricsSong();
+    const bound=await lyrics.bindResult(ctx.song,result,ctx.current);
+    if(bound.ok&&ctx.current()){
+      const adjusted=await readSongLyrics(ctx.song,{allowSources:false});
+      if(adjusted.ok&&ctx.current())return showDiscovered(ctx,adjusted);
+    }
+    return ctx.current()?bound:changedLyricsSong();
+  }));
+  ipcMain.handle('lyrics:sources:offset', (_e,value,expectedId)=>sourceOperation(async()=>{
+    const song=currentSong;
+    if(!song||String(song.id)!==String(expectedId))return {ok:false,error:'曲目已切换，未调整'};
+    const songOffset=lyricSources.setOffset(song.id,value);
+    await loadSongLyrics(song);
+    return {songOffset};
+  }));
+  ipcMain.handle('lyrics:bind', async (_e, expectedId) => {
+    const ctx=lyricOwner(expectedId);
+    if (!ctx) return { ok: false, error: '请先播放要绑定歌词的曲目' };
+    const song = ctx.song;
+    if (win && !win.isDestroyed()) { win.show(); win.focus(); }
+    const picked = await dialog.showOpenDialog(win, { title: '为《' + song.name + '》绑定本地歌词',
+      properties:['openFile'], filters:[{name:'同步歌词',extensions:['lrc','yrc','ttml','vtt','elrc']}] });
+    if (picked.canceled || !picked.filePaths[0]) return {ok:false,canceled:true};
+    if (String(currentSong?.id) !== String(song.id)) return {ok:false,error:'曲目已切换；未绑定歌词'};
+    const r = await lyrics.bind(song, picked.filePaths[0]);
+    if (r.ok && String(currentSong?.id) === String(song.id)) {
+      // Binding is an explicit request to show this track. Restore display if
+      // neither output was enabled and surface a readable result.
+      const st = state.getSettings();
+      if (st.lyricsOnVideo === false) state.updateSettings({ lyricsOnVideo: true });
+      const loaded = await loadSongLyrics(song);
+      if (!loaded.ok) return { ...r, warning: '已保存绑定，当前曲目已切换；下次播放生效。' };
+      return { ...r, rendered: loaded.rendered, source: loaded.source };
+    }
     return r;
   });
 
@@ -1902,9 +2270,11 @@ function registerIpc() {
     try { await shell.openPath(MEDIA_ROOT); return true; } catch { return false; }
   });
   ipcMain.handle('cache:clear', async () => {
+    if (downloads?.inflight?.size) return { ok: false, error: '正在写入或检查缓存，请稍后再清理' };
     let removed = 0, bytes = 0;
     try {
       for (const name of fs.readdirSync(MEDIA_ROOT)) {
+        if (name.endsWith(PENDING_SUFFIX)) continue;
         const full = path.join(MEDIA_ROOT, name);
         try {
           const st = fs.statSync(full);
@@ -1913,6 +2283,16 @@ function registerIpc() {
           fs.rmSync(full, { force: true });
           removed++;
         } catch { /* 单个失败不影响整体 */ }
+      }
+      // A pending marker must never be removed if the corresponding file
+      // could not be deleted (for example, while Windows holds it open).
+      for (const name of fs.readdirSync(MEDIA_ROOT)) {
+        if (!name.endsWith(PENDING_SUFFIX)) continue;
+        const full = path.join(MEDIA_ROOT, name);
+        const media = full.slice(0, -PENDING_SUFFIX.length);
+        if (!fs.existsSync(media)) {
+          try { fs.rmSync(full, { force: true }); } catch { /* 保持不可用 */ }
+        }
       }
     } catch (e) { return { ok: false, error: e.message }; }
     downloads?.clearFinished?.();
@@ -1978,8 +2358,25 @@ function registerIpc() {
     available: ktvApi.availableProviders(ktvApi.loadConfig()).map((p) => p.name),
   }));
 
-  ipcMain.handle('player:loadLocal', (_e, song) => {
-    currentSong = { id: song.id, name: song.name, singer: '本地文件', lang: '', accomp: 0, source: 'local', filename: song.filePath };
+  ipcMain.handle('player:loadLocal', async (_e, song) => {
+    if (!song?.filePath || !isMediaAvailable(song.filePath)) {
+      notify('本地媒体为空、未完成或检查未通过，未开始播放', 'warn');
+      return false;
+    }
+    if (/^online-.*-mv\.mp4$/i.test(path.basename(song.filePath))) {
+      invalidatePlaybackPreparation();
+      const generation = playbackGeneration;
+      advancing = true;
+      const checked = await verifyCachedVideo(song.filePath, { current:()=>generation===playbackGeneration });
+      if (generation !== playbackGeneration) return false;
+      advancing = false;
+      if (!checked.ok && !videoCheckUnknown(checked)) { notify(checked.message, 'warn'); return false; }
+      if (!checked.ok) notify('本地缓存未能完成完整性检测，将尝试原文件播放。','warn');
+    }
+    if (currentEntryId) state.removeFromQueue(currentEntryId);
+    invalidatePlaybackPreparation();
+    currentSong = { id: song.id, name: song.name, singer: '本地文件', lang: '', accomp: 0, source: 'local', filename: song.filePath,
+      mediaKind: /\.(mp3|m4a|flac|aac|wav|ogg|opus|wma)$/i.test(song.filePath) ? 'audio' : 'mv' };
     currentEntryId = null;
     supervisor.setSong(currentSong);
     player.load(song.filePath, { accomp: 0 });
@@ -1990,7 +2387,11 @@ function registerIpc() {
   ipcMain.handle('player:play', () => { player.play(); return true; });
   ipcMain.handle('player:pause', () => { player.pause(); return true; });
   ipcMain.handle('player:toggle', () => { player.togglePlay(); return true; });
-  ipcMain.handle('player:stop', () => { player.stop(); return true; });
+  ipcMain.handle('player:stop', () => {
+    if (advancing && currentEntryId) { state.removeFromQueue(currentEntryId); currentEntryId = null; }
+    invalidatePlaybackPreparation();
+    player.stop(); return true;
+  });
   ipcMain.handle('player:seek', (_e, ms) => { player.seek(ms); return true; });
   ipcMain.handle('player:seekRelative', (_e, d) => { player.seekRelative(d); return true; });
   ipcMain.handle('player:setVolume', (_e, v) => {
@@ -1999,18 +2400,22 @@ function registerIpc() {
     return player.getVolume();
   });
   ipcMain.handle('player:setVocalMode', async (_e, mode) => {
+    const owner = player, current = capturePlaybackOwner(owner);
     if (accompanimentSource && originalSource && (mode === 'accompaniment' || mode === 'original')) {
       // 优先：外挂音轨 + 切 aid（热切换，不 seek 不断音）
-      if (!(await tryHotSwitchVocal(mode))) {
+      const switched = await tryHotSwitchVocal(mode, owner, current);
+      if (!current()) return false;
+      if (!switched) {
         // 回退（libVLC 内核没有外挂音轨能力）：换文件
         const wantAccomp = mode === 'accompaniment';
         if (wantAccomp !== usingAccompaniment) {
-          await switchSource(wantAccomp ? accompanimentSource : originalSource, wantAccomp);
+          await switchSource(wantAccomp ? accompanimentSource : originalSource, wantAccomp, owner, current);
         }
       }
     } else {
-      player.setVocalMode(mode);
+      owner.setVocalMode(mode);
     }
+    if (!current()) return false;
     if (mode === 'original' || mode === 'accompaniment') state.updateSettings({ defaultVocalMode: mode });
     return true;
   });
@@ -2115,11 +2520,9 @@ app.whenReady().then(async () => {
   }
 
   state = new UserState(STATE_FILE).load();
-  lyrics = new LyricsService({ cacheDir: path.join(paths.P.dataRoot, 'lyrics') }).init();
-  // 老缓存后台补到逐字数据时，如果正是当前这首歌，立刻把卡拉OK字幕挂上去
-  lyrics.onWordsReady = (songId, words) => {
-    if (currentSong && currentSong.id === songId) applyVideoLyrics(songId, words, lyrics.readCache(songId));
-  };
+  const lyricsRoot = path.join(paths.P.dataRoot, 'lyrics');
+  lyricSources = new LyricsSources(path.join(lyricsRoot,'sources-v1.json'),{safeStorage,catalog:()=>catalog});
+  lyrics = new LocalLyrics(lyricsRoot,{sources:lyricSources});
   try { ktvApi.ensureTemplate(); } catch (e) { console.warn('[providers] 配置模板写入失败:', e.message); }
 
   createWindow();
@@ -2201,6 +2604,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  invalidatePlaybackPreparation();
   stopLanServer().catch(() => {});
   globalShortcut.unregisterAll();
   if (clickTimer) { clearInterval(clickTimer); clickTimer = null; }

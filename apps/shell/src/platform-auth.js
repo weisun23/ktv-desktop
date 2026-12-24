@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const {createHash} = require('node:crypto');
 
 const PLATFORM_INFO = Object.freeze({
   netease: { label: '网易云', loginUrl: 'https://music.163.com/', cookieUrl: 'https://music.163.com/', cookies: ['MUSIC_U', '__csrf', 'NMTID', '_ntes_nuid'] },
@@ -17,9 +18,33 @@ function cookieHeader(cookies = []) {
     .join('; ');
 }
 
+// Visitor IDs, CSRF tokens and user identifiers alone do not prove sign-in.
+const AUTH_COOKIE_NAMES = Object.freeze({
+  netease: ['music_u'],
+  qq: ['qqmusic_key','qm_keyst','skey','p_skey'],
+  kugou: ['token'],
+  migu: ['migu_music_token','music_token'],
+});
+function validCookie(c) {
+  return c && String(c.value || '').length > 0 &&
+    (!Number.isFinite(c.expirationDate) || c.expirationDate * 1000 > Date.now());
+}
+function authCookies(platform, cookies = []) {
+  const names = new Set(AUTH_COOKIE_NAMES[platform] || []);
+  return cookies.filter(c => validCookie(c) && names.has(String(c.name || '').toLowerCase()));
+}
 function hasAuthCookie(platform, cookies = []) {
-  const names = new Set((PLATFORM_INFO[platform]?.cookies || []).map((x) => x.toLowerCase()));
-  return cookies.some((c) => names.has(String(c?.name || '').toLowerCase()) && String(c?.value || '').length > 0);
+  return authCookies(platform, cookies).length > 0;
+}
+function parseCookieHeader(text) {
+  return String(text || '').split(';').flatMap(part => {
+    const i=part.indexOf('=');
+    return i>0 ? [{name:part.slice(0,i).trim(),value:part.slice(i+1).trim()}] : [];
+  });
+}
+function fingerprint(platform, cookies) {
+  // Used solely to detect a fresh credential, without exposing secret values.
+  return createHash('sha256').update(cookieHeader(authCookies(platform,cookies))).digest('hex');
 }
 
 class PlatformAuthService {
@@ -67,7 +92,7 @@ class PlatformAuthService {
   async _readCookies(platform) {
     const ses = this.session?.fromPartition?.('persist:ktv-auth-' + platform);
     if (!ses?.cookies?.get) return [];
-    try { return await ses.cookies.get({}); } catch { return []; }
+    try { return await ses.cookies.get({ url: PLATFORM_INFO[platform]?.cookieUrl }); } catch { return []; }
   }
 
   async _setSessionCookies(platform, cookie) {
@@ -89,13 +114,21 @@ class PlatformAuthService {
     return count > 0 ? { ok: true, count } : { ok: false, error: '没有解析出有效 Cookie' };
   }
 
+  _storedCookie(platform) {
+    const record = this.data.platforms[platform];
+    if (!record?.cookieEnc || (record.expiresAt && Number(record.expiresAt) <= Date.now())) return '';
+    const text=this._decrypt(record.cookieEnc);
+    return hasAuthCookie(platform,parseCookieHeader(text)) ? text : '';
+  }
+
   async status() {
     const out = {};
     for (const [id, info] of Object.entries(PLATFORM_INFO)) {
       const record = this.data.platforms[id];
       const sessionCookies = await this._readCookies(id);
       const sessionLoggedIn = hasAuthCookie(id, sessionCookies);
-      const fileCookie = record?.cookieEnc ? this._decrypt(record.cookieEnc) : '';
+      const fileCookie = this._storedCookie(id);
+      const expiry = Number(record?.expiresAt || 0);
       out[id] = {
         id,
         label: info.label,
@@ -104,6 +137,7 @@ class PlatformAuthService {
         sessionLoggedIn,
         fileLoggedIn: !!fileCookie,
         needsRelogin: !!record?.cookieEnc && !sessionLoggedIn && !fileCookie,
+        credentialState: sessionLoggedIn ? 'present' : fileCookie ? 'stored' : expiry && expiry <= Date.now() ? 'expired' : 'missing',
         updatedAt: record?.updatedAt || 0,
       };
     }
@@ -112,15 +146,14 @@ class PlatformAuthService {
 
   async getCookieHeader(platform) {
     const sessionCookies = await this._readCookies(platform);
-    if (hasAuthCookie(platform, sessionCookies)) return cookieHeader(sessionCookies);
-    const record = this.data.platforms[platform];
-    return record?.cookieEnc ? this._decrypt(record.cookieEnc) : '';
+    if (hasAuthCookie(platform, sessionCookies)) return cookieHeader(sessionCookies.filter(validCookie));
+    return this._storedCookie(platform);
   }
 
   async importCookie(platform, cookie) {
     if (!PLATFORM_INFO[platform]) return { ok: false, reason: 'PLATFORM_UNAVAILABLE', error: '未知平台: ' + platform };
     const text = String(cookie || '').trim();
-    if (!text) return { ok: false, reason: 'AUTH_REQUIRED', error: 'Cookie 不能为空' };
+    if (!text || !hasAuthCookie(platform, parseCookieHeader(text))) return { ok: false, reason: 'AUTH_REQUIRED', error: '没有有效的登录凭证（访客标识不算登录）' };
 
     const sessionSaved = await this._setSessionCookies(platform, text);
     let fileSaved = false;
@@ -153,11 +186,18 @@ class PlatformAuthService {
   }
 
   async _saveSessionCookies(platform) {
-    const cookies = await this._readCookies(platform);
-    if (!hasAuthCookie(platform, cookies)) return { ok: false, reason: 'AUTH_REQUIRED', error: '未检测到登录状态，请先在窗口中完成登录' };
-    const saved = await this.importCookie(platform, cookieHeader(cookies));
-    if (!saved.ok) return saved;
-    return { ok: true, status: saved.status };
+    const cookies = (await this._readCookies(platform)).filter(validCookie);
+    const auth=authCookies(platform,cookies);
+    if (!auth.length) return { ok: false, reason: 'AUTH_REQUIRED', error: '未检测到登录凭证，请先在平台官网中完成登录' };
+    const expiry=auth.map(c=>Number(c.expirationDate)*1000).filter(n=>Number.isFinite(n)&&n>Date.now());
+    // Preserve the native cookie's security options/expiry. Never re-create
+    // a session cookie in Chromium merely to save it for this application.
+    try {
+      this.data.platforms[platform] = { cookieEnc: this._encrypt(cookieHeader(cookies)), updatedAt:Date.now(),
+        ...(expiry.length ? {expiresAt:Math.min(...expiry)} : {}) };
+      this._save();
+    } catch { /* the official persisted session can still be used */ }
+    return {ok:true,status:(await this.status())[platform]};
   }
 
   async openLogin(platform) {
@@ -180,45 +220,45 @@ class PlatformAuthService {
       webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true },
     });
     this.loginWindows.set(platform, loginWin);
-    loginWin.loadURL(info.loginUrl);
-
-    const injectDoneButton = () => {
-      const script = `(() => {
-        if (document.getElementById('ktv-login-done')) return;
-        const b = document.createElement('button');
-        b.id = 'ktv-login-done';
-        b.textContent = '我已登录，完成';
-        b.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:2147483647;padding:10px 16px;border:0;border-radius:8px;background:#1f8fff;color:#fff;font:14px Microsoft YaHei;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.25)';
-        b.onclick = () => window.close();
-        document.body.appendChild(b);
-      })()`;
-      loginWin.webContents?.executeJavaScript?.(script).catch(() => {});
-    };
-    loginWin.webContents?.on?.('did-finish-load', injectDoneButton);
-
+    // Login uses the official page and its own scanning/confirmation method.
+    // No injected credential-capture code or emulated provider protocol.
+    const initial = fingerprint(platform, await this._readCookies(platform));
     return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result) => {
+      let settled = false, checking = false, failures = 0;
+      let timer, deadline;
+      const finish = (result, close = false) => {
         if (settled) return;
         settled = true;
-        clearInterval(timer);
+        clearInterval(timer);clearTimeout(deadline);
         this.loginWindows.delete(platform);
         resolve(result);
+        if (close && !loginWin.isDestroyed?.()) loginWin.close();
       };
-      const timer = setInterval(async () => {
-        const saved = await this._saveSessionCookies(platform);
-        if (saved.ok) {
-          finish({ ok: true, loggedIn: true, status: saved.status });
-          if (!loginWin.isDestroyed?.()) loginWin.close();
-        }
-      }, 1000);
-      if (timer.unref) timer.unref();
-
-      loginWin.on?.('closed', async () => {
-        if (settled) return;
-        const saved = await this._saveSessionCookies(platform);
-        finish(saved);
-      });
+      const check = async (onClose = false) => {
+        if (settled || (checking && !onClose)) return;
+        checking = true;
+        try {
+          const cookies = await this._readCookies(platform);
+          if (settled) return;
+          failures = 0;
+          // Existing credentials should not auto-close a fresh official login
+          // window. Wait for a different credential or for the user to close.
+          if (hasAuthCookie(platform,cookies) && (onClose || fingerprint(platform,cookies)!==initial)) {
+            const saved=await this._saveSessionCookies(platform);
+            if (saved.ok) finish({ok:true,loggedIn:true,status:saved.status},!onClose);
+            else if (onClose) finish(saved);
+          } else if(onClose) finish({ok:false,reason:'AUTH_REQUIRED',error:'登录窗口已关闭，尚未检测到有效登录凭证。'});
+        } catch {
+          if (onClose || ++failures > 2) finish({ok:false,reason:'PLATFORM_UNAVAILABLE',error:'读取登录状态失败，请重新打开平台官网。'},!onClose);
+        } finally {checking=false}
+      };
+      timer=setInterval(()=>void check(),2000);
+      deadline=setTimeout(()=>finish({ok:false,reason:'AUTH_EXPIRED',error:'登录等待超时；可重新打开平台官网刷新二维码。'},true),180000);
+      if(timer.unref)timer.unref();if(deadline.unref)deadline.unref();
+      loginWin.on?.('closed',()=>void check(true));
+      try {
+        Promise.resolve(loginWin.loadURL(info.loginUrl)).catch(()=>finish({ok:false,reason:'PLATFORM_UNAVAILABLE',error:'平台官网未能打开，请检查网络后重试。'},true));
+      } catch { finish({ok:false,reason:'PLATFORM_UNAVAILABLE',error:'平台官网未能打开，请检查网络后重试。'},true); }
     });
   }
 }

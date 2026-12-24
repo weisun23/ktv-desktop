@@ -1,0 +1,11 @@
+# Runtime source and notices
+
+KTV Desktop does not contain music, lyrics, catalog databases, platform credentials, or user data. Its optional and bundled software dependencies retain their original licenses. The project license does not restrict the rights granted to those dependencies by their own licenses.
+
+- Electron 33.4.11: https://github.com/electron/electron/tree/v33.4.11 — original Electron and Chromium notices in the application root. Source: https://github.com/electron/electron/archive/refs/tags/v33.4.11.tar.gz
+- Node.js v22.12.0 win-x64: https://nodejs.org/dist/v22.12.0/ — complete upstream LICENSE in `runtime/node/LICENSE.txt`; source https://nodejs.org/dist/v22.12.0/node-v22.12.0.tar.gz
+- VLC/libVLC 3.0.21: https://download.videolan.org/pub/videolan/vlc/3.0.21/ — upstream AUTHORS/COPYING/README included unchanged; source https://download.videolan.org/pub/videolan/vlc/3.0.21/vlc-3.0.21.tar.xz
+- mpv v0.41.0-1055-g6fd80b200, Windows x64 distribution built by shinchiro: mpv source https://github.com/mpv-player/mpv/tree/6fd80b2003873ef2bed09e78374549687a143236 ; FFmpeg build N-126773-g7d14defcc source https://github.com/FFmpeg/FFmpeg/tree/7d14defcc1b56a53f35dc78072844daaf50d58ea ; upstream Windows build recipes https://github.com/shinchiro/mpv-winbuild-cmake/tree/05a60b3cfd04e3e3b89918f4a27f3dde2935dff2 (latest commit at published build time). GPL/LGPL notices are included in `runtime/mpv`. The old upstream dated binary archive is no longer hosted; the above source identifiers are retained independently. GPL/LGPL source and build information are not subject to KTV Desktop's non-commercial restrictions.
+- sax 1.6.1: BlueOak-1.0.0, original license accompanies package. Source https://github.com/isaacs/sax-js and locked npm tarball https://registry.npmjs.org/sax/-/sax-1.6.1.tgz
+
+The source links above are project provenance; for separate optional packages consult their official distribution and corresponding source/license notices. See THIRD_PARTY_NOTICES.md for original project attribution.

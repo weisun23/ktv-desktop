@@ -6,8 +6,8 @@
  *   node src/cli.js --manifest <清单路径或URL> --target <安装目录> [--force]
  *
  * 示例（从 maidong 的本地分片目录安装）:
- *   node src/cli.js --manifest <maidong-ktv-dir>\database_publish\database\manifest.json \
- *                   --target <repo>\resources\catalog
+ *   node src/cli.js --manifest <authorized-catalog-dir>\manifest.json \
+ *                   --target resources\catalog
  */
 'use strict';
 
@@ -37,7 +37,7 @@ async function main() {
   const t0 = Date.now();
   const result = await installCatalog({
     // URL 不能走 path.resolve，否则会被当成相对路径拼成本地路径
-    manifestSource: /^https?:\/\//i.test(args.manifest) ? args.manifest : path.resolve(args.manifest),
+    manifestSource: /^(?:https?|file):\/\//i.test(args.manifest) ? args.manifest : path.resolve(args.manifest),
     targetDir: path.resolve(args.target),
     force: args.force,
     onProgress: ({ phase, percent, detail }) => {

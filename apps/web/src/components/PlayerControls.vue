@@ -49,13 +49,14 @@
         @click="$emit('vocal', vocalMode === 'accompaniment' ? 'original' : 'accompaniment')"
       >{{ vocalMode === 'accompaniment' ? '伴唱' : '原唱' }}</button>
       <button v-if="level === 0" :class="{ active: vocalMode === 'stereo' }" @click="$emit('vocal', 'stereo')" :disabled="!hasMedia || strategy === 'track'">立体声</button>
-      <!-- 这个「词」切的是**画面里**的歌词（居中滚动），不是底部的 HTML 歌词条。
-           底部歌词条在设置页里开关。之前切错对象，用户按了半天画面上的字还在。 -->
       <button
         :class="{ active: lyricsOnVideo }"
+        :disabled="lyricsSearching"
+        aria-label="词"
         @click="$emit('lyrics')"
-        :title="lyricsOnVideo ? '隐藏画面里的歌词（居中滚动）' : '显示画面里的歌词（居中滚动）'"
-      >词</button>
+        :title="lyricsSearching ? '正在搜索同步歌词' : lyricsOnVideo ? '隐藏画面歌词' : '显示并自动搜索当前歌曲歌词'"
+      >{{ lyricsSearching ? '…' : '词' }}</button>
+      <button aria-label="搜索歌词" class="lyrics-search" :disabled="lyricsSearching" @click="$emit('lyricsSearch')" title="手动搜索和选择歌词"><Icon name="search" :size="14" /></button>
     </div>
 
     <div v-if="pitchSupported && level <= 2" class="pitch" :title="pitchText">
@@ -97,10 +98,11 @@ const props = defineProps({
   fullscreen: { type: Boolean, default: false },
   showLyrics: { type: Boolean, default: true },
   lyricsOnVideo: { type: Boolean, default: true },
+  lyricsSearching: { type: Boolean, default: false },
   pitch: { type: Number, default: 0 },
   pitchSupported: { type: Boolean, default: false },
 })
-const emit = defineEmits(['toggle', 'next', 'fullscreen', 'seek', 'seekRelative', 'volume', 'vocal', 'lyrics', 'pitch', 'pitchStep'])
+const emit = defineEmits(['toggle', 'next', 'fullscreen', 'seek', 'seekRelative', 'volume', 'vocal', 'lyrics', 'lyricsSearch', 'pitch', 'pitchStep'])
 
 /**
  * 响应式分级：控制条不能换行（换行会顶高左栏、挤占画面），
@@ -243,6 +245,7 @@ function fmt(ms) {
 
 .vocal { display: flex; gap: 4px; flex: 0 0 auto; padding-left: 10px; border-left: 1px solid var(--line); }
 .vocal button { padding: 7px 10px; font-size: 12px; }
+.vocal .lyrics-search { display:flex; align-items:center; padding:7px; }
 .vocal button:disabled { background: var(--btn); border-color: var(--line); color: var(--dim); }
 
 .pitch { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; padding-left: 9px; border-left: 1px solid var(--line); }

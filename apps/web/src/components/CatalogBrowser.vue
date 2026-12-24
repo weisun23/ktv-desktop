@@ -1,5 +1,5 @@
 <template>
-  <div class="catalog">
+  <div ref="catalogRoot" class="catalog">
     <!-- 顶部：分类页签 + 曲库状态 -->
     <div class="tabs">
       <button
@@ -14,7 +14,7 @@
          一切正常时它只是一行噪音（曲库规模/取流方式），却要占掉 22px ——
          右侧列表本来就只能显示五六行，这 22px 很值钱。
          正常时的曲库规模挪到下面工具栏的右侧。 -->
-    <div v-if="!catalogReady || !providers.length" class="status-line">
+    <div v-if="needsCatalogTab || (isSongList && !providers.length)" class="status-line">
       <span class="stat warn">{{ catalogReady ? providerText : statText }}</span>
     </div>
 
@@ -39,7 +39,7 @@
         </div>
         <button v-if="query" class="clear-q" title="清空搜索词" aria-label="清空搜索词"
           @click="clearQuery"><Icon name="close" :size="13" /></button>
-        <button @click="runSearch(1)" :disabled="loading">搜索</button>
+        <button @click="runSearch(1)">搜索</button>
         <!-- 下拉筛选包成一组：整组换行，不会出现"一个下拉孤零零留在第二行" -->
         <span class="filters">
           <select v-if="tab === 'singers'" v-model="filterArea" @change="applySingerFilter" @keydown.stop title="按地区筛选">
@@ -78,7 +78,7 @@
         </div>
         <button v-if="query" class="clear-q" title="清空搜索词" aria-label="清空搜索词"
           @click="clearQuery"><Icon name="close" :size="13" /></button>
-        <button @click="loadOnline(1)" :disabled="loading">搜索</button>
+        <button @click="loadOnline(1)">搜索</button>
         <div class="mini-seg">
           <button :class="{ active: !onlineOnlyMv }" @click="setOnlineMode(false)">搜歌</button>
           <button :class="{ active: onlineOnlyMv }" @click="setOnlineMode(true)">搜 MV</button>
@@ -140,7 +140,7 @@
           <span class="sk-lines"><i class="sk-name"></i><i class="sk-meta"></i></span>
         </div>
       </div>
-      <div v-else-if="!catalogReady" class="empty notice first-run">
+      <div v-else-if="needsCatalogTab" class="empty notice first-run">
         <div class="fr-title">曲库还没装</div>
         <div class="fr-desc">
           曲库是曲目数据（约 440MB 下载、988MB 解压）。装好之后就能搜 67 万首歌并在线播放。
@@ -166,7 +166,7 @@
       </div>
 
       <!-- 歌曲 -->
-      <template v-if="isSongList && songs.length">
+      <template v-if="!loading && !needsCatalogTab && isSongList && songs.length">
         <div
           v-for="s in songs"
           :key="s.id"
@@ -212,12 +212,14 @@
       </template>
 
       <!-- 在线结果（网易云 / 酷我） -->
-      <template v-else-if="tab === 'online' && onlineSongs.length">
+      <template v-else-if="!loading && tab === 'online' && onlineSongs.length">
         <div
           v-for="s in onlineSongs"
           :key="s.platform + '-' + s.id"
           :data-id="s.platform + '-' + s.id"
           class="song"
+          :class="{ selected: selectedId === s.platform + '-' + s.id }"
+          @click="selectedId = s.platform + '-' + s.id"
           @dblclick="playOnlineNow(s)"
           @contextmenu.prevent="showOnlineMenu($event, s)"
         >
@@ -229,7 +231,7 @@
             alt=""
             loading="lazy"
             referrerpolicy="no-referrer"
-            :title="s.hasMv ? '有官方 MV，双击播放 MV' : '在线音频，双击播放'"
+            :title="s.hasMv ? '有官方 MV，双击播放 MV' : (s.platform === 'netease' ? '此版本没有可核对的 MV，不能播放' : '在线音频，双击播放')"
             @error="hideBrokenCover"
           />
           <span v-else class="cover cover-none" :style="{ background: avatarTint(s.title) }" :title="s.hasMv ? '有官方 MV' : '在线音频'">{{ (s.title || '?').slice(0, 1) }}</span>
@@ -241,6 +243,7 @@
               <i>·</i><span>{{ platformLabel(s.platform) }}</span>
               <template v-if="needsLogin(s.platform)"><i>·</i><span class="auth-tag">需登录</span></template>
               <template v-if="s.hasMv"><i>·</i><span class="mv-tag">MV</span></template>
+              <template v-else-if="s.platform === 'netease'"><i>·</i><span>无 MV · 可绑定本地音频</span></template>
             </span>
           </span>
           <span class="col-actions">
@@ -257,8 +260,8 @@
         </div>
       </template>
       <!-- 歌手 -->
-      <template v-else-if="tab === 'singers' && singers.length">
-        <button v-for="g in singers" :key="g.id" class="song singer" :data-id="g.id" @click="openSinger(g)">
+      <template v-else-if="!loading && !needsCatalogTab && tab === 'singers' && singers.length">
+        <button v-for="g in singers" :key="g.id" class="song singer" :class="{ selected: selectedId === g.id }" :data-id="g.id" @click="openSinger(g)">
           <!-- 歌手头像：曲库里只存文件名，URL 由曲库服务按 CDN 前缀拼好 -->
           <img v-if="g.imageUrl" class="avatar" :src="g.imageUrl" alt="" loading="lazy"
             referrerpolicy="no-referrer" @error="hideBrokenCover" />
@@ -276,8 +279,8 @@
       </template>
 
       <!-- 本地文件 -->
-      <template v-else-if="tab === 'local' && localSongs.length">
-        <button v-for="s in localSongs" :key="s.id" class="song" :data-id="s.id" @click="$emit('playLocal', s)">
+      <template v-else-if="!loading && tab === 'local' && localSongs.length">
+        <button v-for="s in localSongs" :key="s.id" class="song" :class="{ selected: selectedId === s.id }" :data-id="s.id" @click="$emit('playLocal', s)">
           <span class="playable on"></span>
           <span class="info">
             <span class="name">{{ s.name }}</span>
@@ -286,7 +289,7 @@
         </button>
       </template>
 
-      <div v-else-if="!loading && !notice" class="empty empty-card">
+      <div v-else-if="!loading && !notice && !needsCatalogTab" class="empty empty-card">
         <Icon name="search" :size="34" />
         <b>没有找到匹配的歌曲</b>
         <small>换个关键词，或切换数据源后再试</small>
@@ -307,7 +310,7 @@
         <span><i class="playable online"></i>在线</span>
         <span><i class="playable"></i>不可播</span>
       </div>
-      <div v-if="currentList.length && paginated" class="pager">
+      <div v-if="!needsCatalogTab && paginated && (currentList.length || page > 1 || loading)" class="pager">
         <label class="psize" title="每页显示多少条">
           <span class="psize-label">每页</span>
           <select :value="pageSize" @change="setPageSize(Number($event.target.value))">
@@ -348,6 +351,7 @@ const props = defineProps({
   sourceMode: { type: String, default: 'maidong' },
 })
 
+const catalogRoot = ref(null)
 const selectedId = ref('')
 const menu = ref(null)
 
@@ -405,7 +409,7 @@ const tabs = computed(() => (props.sourceMode === 'online'
   : [{ id: 'hot', label: '热歌榜' }, { id: 'search', label: '搜索' },
      { id: 'singers', label: '歌手' }, { id: 'local', label: '本地文件' }]))
 
-const tab = ref('hot')
+const tab = ref(props.sourceMode === 'online' ? 'online' : 'hot')
 const query = ref('')
 const searchInput = ref(null)
 const lang = ref('')
@@ -421,6 +425,7 @@ const page = ref(1)          // 当前页码（显式分页）
 /** 每页条数可选：条数越少翻页越轻，越多越省得翻 */
 const PAGE_OPTIONS = [20, 30, 50, 100]
 const pageSize = ref(30)
+let pageSizeEdited = false
 
 /** 哪些标签是分页的：本地文件一次扫完，没有下一页 */
 const paginated = computed(() => ['hot', 'search', 'singers', 'singerSongs', 'online'].includes(tab.value))
@@ -437,7 +442,7 @@ const covers = ref({})        // songId -> 封面 URL（曲库自己的数据里
 let offCoverReady = null
 // 在线搜歌：结果来自网易云（曲库里没有的歌）
 const onlineSongs = ref([])
-const onlineOnlyMv = ref(false)
+const onlineOnlyMv = ref(props.sourceMode === 'online')
 const onlinePlatforms = ref([])
 const onlinePlatform = ref('netease')
 const authStatus = ref({})
@@ -468,6 +473,7 @@ const bridge = window.ktv || {
 
 
 const isSongList = computed(() => ['hot', 'search', 'singerSongs'].includes(tab.value))
+const needsCatalogTab = computed(() => !catalogReady.value && (isSongList.value || tab.value === 'singers'))
 const tabLabel = computed(() => {
   if (tab.value === 'hot') return '热歌榜'
   if (tab.value === 'search') return query.value ? `搜索「${query.value}」` : '搜索结果'
@@ -609,16 +615,43 @@ function scrollListTop() {
   if (el) el.scrollTop = 0
 }
 
-async function loadHot(pageNo = 1) {
+// IPC 无法取消旧请求；只有最后发起的列表请求可以写入界面。
+let listVersion = 0
+let listStartedTab = ''
+function invalidateList() {
+  ++listVersion
+  listStartedTab = ''
+  loading.value = false
+  selectedId.value = ''
+}
+function beginList(pageNo, rows) {
+  invalidateList()
+  listStartedTab = tab.value
   page.value = pageNo
-  loading.value = true; notice.value = ''
+  loading.value = true
+  notice.value = ''
+  hasMore.value = false
+  rows.value = []
+  return listVersion
+}
+function isCurrentList(version) { return version === listVersion }
+function failList(version, error) {
+  if (isCurrentList(version)) notice.value = error?.message || String(error)
+}
+function finishList(version) {
+  if (isCurrentList(version)) loading.value = false
+}
+
+async function loadHot(pageNo = 1) {
+  const version = beginList(pageNo, songs)
   try {
     const r = await bridge.catalog.hot({ limit: pageSize.value, offset: (pageNo - 1) * pageSize.value })
+    if (!isCurrentList(version)) return
     songs.value = r.songs
     hasMore.value = r.hasMore
     scrollListTop()
     loadCovers()
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 async function runSearch(pageNo = 1) {
@@ -627,50 +660,52 @@ async function runSearch(pageNo = 1) {
   if (pageNo === 1 && query.value.trim()) {
     bridge.searchHistory?.add(query.value.trim()).then(refreshHistory).catch(() => {})
   }
-  page.value = pageNo
-  loading.value = true; notice.value = ''
+  const version = beginList(pageNo, songs)
+  const keyword = query.value
   try {
     const r = await bridge.catalog.search({
-      keyword: query.value, lang: lang.value, limit: pageSize.value, offset: (pageNo - 1) * pageSize.value,
+      keyword, lang: lang.value, limit: pageSize.value, offset: (pageNo - 1) * pageSize.value,
     })
+    if (!isCurrentList(version)) return
     songs.value = r.songs
     hasMore.value = r.hasMore
     scrollListTop()
     loadCovers()
-    if (!r.songs.length) notice.value = pageNo > 1 ? '没有更多了' : `没有找到「${query.value}」`
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+    if (!r.songs.length) notice.value = pageNo > 1 ? '没有更多了' : `没有找到「${keyword}」`
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 // 歌手列表分页。后端返回的是纯数组（没有 hasMore），
 // 所以用「返回条数是否等于每页数」判断还有没有下一页。
 async function loadSingers(pageNo = 1) {
-  page.value = pageNo
-  loading.value = true; notice.value = ''
+  const version = beginList(pageNo, singers)
+  const keyword = query.value
   try {
     const list = await bridge.catalog.singers({
-      keyword: query.value, letter: activeLetter.value,
+      keyword, letter: activeLetter.value,
       area: filterArea.value, type: filterType.value,
       limit: pageSize.value, offset: (pageNo - 1) * pageSize.value,
     })
+    if (!isCurrentList(version)) return
     singers.value = list
     hasMore.value = list.length >= pageSize.value
     scrollListTop()
-    if (!list.length) notice.value = pageNo > 1 ? '没有更多了' : `没有找到歌手「${query.value}」`
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+    if (!list.length) notice.value = pageNo > 1 ? '没有更多了' : `没有找到歌手「${keyword}」`
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 async function openSinger(g, pageNo = 1) {
   if (pageNo === 1) { currentSinger.value = g; tab.value = 'singerSongs' }
-  page.value = pageNo
-  loading.value = true; notice.value = ''
+  const version = beginList(pageNo, songs)
   try {
     const list = await bridge.catalog.singerSongs(g.id, { limit: pageSize.value, offset: (pageNo - 1) * pageSize.value })
+    if (!isCurrentList(version)) return
     songs.value = list
     hasMore.value = list.length >= pageSize.value
     scrollListTop()
     loadCovers()
     if (!list.length) notice.value = pageNo > 1 ? '没有更多了' : '这位歌手名下没有曲目'
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 /** 在线内容：输入为空时加载热门榜，有词时搜索。 */
@@ -689,22 +724,23 @@ function onOnlinePlatformChange() {
 }
 
 async function loadOnline(pageNo = 1) {
-  page.value = pageNo
-  loading.value = true; notice.value = ''
+  const version = beginList(pageNo, onlineSongs)
+  const keyword = query.value
   try {
-    const isHot = !query.value.trim()
+    const isHot = !keyword.trim()
     const r = isHot
       ? await bridge.online.hot({ platform: onlinePlatform.value, page: pageNo, pageSize: pageSize.value, onlyMv: onlineOnlyMv.value })
-      : await bridge.online.search({ platform: onlinePlatform.value, keyword: query.value, page: pageNo, pageSize: pageSize.value, onlyMv: onlineOnlyMv.value })
+      : await bridge.online.search({ platform: onlinePlatform.value, keyword, page: pageNo, pageSize: pageSize.value, onlyMv: onlineOnlyMv.value })
+    if (!isCurrentList(version)) return
     if (!r.ok) { notice.value = r.error || '在线搜索失败'; return }
     onlineSongs.value = r.songs
     hasMore.value = r.hasMore
     scrollListTop()
     if (!r.songs.length) {
       notice.value = pageNo > 1 ? '没有更多了'
-        : (isHot ? '这个平台暂时没有热门内容' : (onlineOnlyMv.value ? `没找到带 MV 的「${query.value}」` : `在线也没找到「${query.value}」`))
+        : (isHot ? '这个平台暂时没有热门内容' : (onlineOnlyMv.value ? `没找到带 MV 的「${keyword}」` : `在线也没找到「${keyword}」`))
     }
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 function onlineKeyOf(it) { return String(it?.platform || '') + ':' + String(it?.id || '') }
@@ -748,8 +784,10 @@ function showOnlineMenu(event, song) {
   menu.value?.open(event, [
     { action: 'playNow', label: '立即唱' },
     { action: 'order', label: '加入已点' },
+    ...(song.hasMv ? [{ action:'bindLocalMv', label:'绑定同版本本地 MV（缓存损坏时自动使用）' }] : []),
+    ...(song.platform === 'netease' && !song.hasMv ? [{ action: 'bindLocalAudio', label: '为此曲绑定本地音频' }] : []),
     ...(canLogin(song.platform) ? [{ action: 'auth', label: '登录该平台账号' }] : []),
-    { action: 'play', label: song.hasMv ? '直接播放 MV' : '直接播放' },
+    { action: 'play', label: song.hasMv ? '直接播放 MV（不使用缓存）' : '直接播放' },
     { action: 'playlist', label: '加入歌单' },
     { action: 'copyName', label: '复制歌名' },
   ], {
@@ -758,12 +796,38 @@ function showOnlineMenu(event, song) {
       if (action === 'playNow') playOnlineNow(song)
       else if (action === 'order') orderOnline(song)
       else if (action === 'auth') emit('openAuth', song.platform)
+      else if (action === 'bindLocalAudio') bindLocalAudio(song)
+      else if (action === 'bindLocalMv') bindLocalMv(song)
       else if (action === 'play') playOnline(song)
       // 在线歌没有曲库 id，交给上层走 addOnline 流程（会先存元数据再入歌单）
       else if (action === 'playlist') emit('addOnlineToPlaylist', JSON.parse(JSON.stringify(song)))
       else if (action === 'copyName') navigator.clipboard?.writeText(`${song.title} - ${song.artist || ''}`)
     },
   })
+}
+
+async function bindLocalMv(song) {
+  const version = listVersion
+  const action = ++onlineActionVersion
+  notice.value = '请选择同一版本、你有权播放的本地 MP4…'
+  try {
+    const r = await bridge.online.bindLocalMv(JSON.parse(JSON.stringify(song)))
+    if (!isCurrentList(version) || action !== onlineActionVersion) return
+    notice.value = r.ok ? '已绑定完整本地 MV，缓存损坏时会自动使用该文件。' : (r.canceled ? '已取消。' : r.error || '绑定失败。')
+  } catch (e) {
+    if (isCurrentList(version) && action === onlineActionVersion) notice.value = '绑定失败：' + e.message
+  }
+}
+
+async function bindLocalAudio(song) {
+  if (loading.value) return
+  loading.value = true
+  notice.value = '请选择与此曲完全一致、你有权播放的本地音频…'
+  try {
+    const r = await bridge.online.bindLocalAudio(JSON.parse(JSON.stringify(song)))
+    notice.value = r.ok ? '本地音频已绑定，可以点歌或立即唱。' : (r.canceled ? '已取消。' : r.error || '绑定失败。')
+  } catch (e) { notice.value = '绑定失败：' + e.message }
+  finally { loading.value = false }
 }
 
 function onlineFailure(r) {
@@ -774,49 +838,67 @@ function onlineFailure(r) {
   return r?.message || r?.error || ''
 }
 
+// 点歌回执不能结束其他列表请求的 loading，也不能覆盖新页面的提示。
+let onlineActionVersion = 0
 /** 在线点歌：加入已点队列，空闲时才立即开始。 */
 async function orderOnline(item) {
-  loading.value = true; notice.value = ''
+  const version = listVersion
+  const action = ++onlineActionVersion
+  notice.value = ''
   try {
     const r = await bridge.queue.orderOnline(JSON.parse(JSON.stringify(item)), {})
+    if (!isCurrentList(version) || action !== onlineActionVersion) return
     if (r.duplicate) notice.value = r.message || '已经在已点列表里了'
     else if (!r.ok) notice.value = onlineFailure(r) || '点歌失败'
     else if (r.preparing) notice.value = '已加入已点，正在准备播放…'
     else notice.value = r.startedImmediately ? '已加入已点并开始播放' : '已加入已点'
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) {
+    if (isCurrentList(version) && action === onlineActionVersion) notice.value = e.message
+  }
 }
 
 /** 在线立即唱：加入已点并马上切过去。 */
 async function playOnlineNow(item) {
-  loading.value = true; notice.value = ''
+  const version = listVersion
+  const action = ++onlineActionVersion
+  notice.value = ''
   try {
     const r = await bridge.queue.orderOnline(JSON.parse(JSON.stringify(item)), { playNow: true })
+    if (!isCurrentList(version) || action !== onlineActionVersion) return
     if (!r.ok) notice.value = onlineFailure(r) || '立即唱失败'
     else if (r.preparing) notice.value = '已加入已点，正在准备播放…'
     else notice.value = r.kind === 'mv' ? '正在播放 MV' : '正在播放'
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) {
+    if (isCurrentList(version) && action === onlineActionVersion) notice.value = e.message
+  }
 }
 
 /** 在线点播：有 MV 就播 MV（网易云 mp4 直链），否则播酷我音频。 */
 async function playOnline(item) {
-  loading.value = true; notice.value = ''
+  const version = listVersion
+  const action = ++onlineActionVersion
+  notice.value = ''
   try {
     // 响应式对象是 Proxy，Electron IPC 的结构化克隆无法处理，必须先转成普通对象
     const r = await bridge.online.play(JSON.parse(JSON.stringify(item)))
+    if (!isCurrentList(version) || action !== onlineActionVersion) return
     if (!r.ok) notice.value = onlineFailure(r) || '在线播放失败'
     else notice.value = r.kind === 'mv' ? `正在播放 MV（${r.quality}p）` : '正在播放在线音频'
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+  } catch (e) {
+    if (isCurrentList(version) && action === onlineActionVersion) notice.value = e.message
+  }
 }
 async function loadLocal() {
-  loading.value = true; notice.value = ''
-  hasMore.value = false      // 本地文件是一次扫完的，没有"下一页"
+  const version = beginList(1, localSongs)
   try {
-    localSongs.value = await bridge.library.scan()
-    // 本地文件也试着配封面（按文件名猜歌名，多半查不到，查不到就保持占位）
-    mediaRoot.value = await bridge.library.mediaRoot()
+    const list = await bridge.library.scan()
+    const directory = await bridge.library.mediaRoot()
     await refreshLocalFiles()
-    if (!localSongs.value.length) notice.value = '本地没有媒体文件'
-  } catch (e) { notice.value = e.message } finally { loading.value = false }
+    if (!isCurrentList(version)) return
+    localSongs.value = list
+    mediaRoot.value = directory
+    if (!list.length) notice.value = '本地没有媒体文件'
+  } catch (e) { failList(version, e) } finally { finishList(version) }
 }
 
 /** 改每页条数：回到第 1 页重新加载（页码会失去意义） */
@@ -824,8 +906,9 @@ async function setPageSize(n) {
   const v = PAGE_OPTIONS.includes(Number(n)) ? Number(n) : 30
   if (v === pageSize.value) return
   pageSize.value = v
+  pageSizeEdited = true
+  gotoPage(1, true)
   try { await bridge.settings.update({ pageSize: v }) } catch { /* 存不上也不影响本次 */ }
-  gotoPage(1)
 }
 
 /** 输入框跳页：非法值就当没输入 */
@@ -853,11 +936,14 @@ async function clearHistory() {
 }
 
 /** 重新拉首字母分布（筛选变了计数也要跟着变，否则点进去是空的） */
+let lettersVersion = 0
 async function refreshLetters() {
+  const version = ++lettersVersion
   try {
-    letters.value = await bridge.catalog.singerLetters({
+    const list = await bridge.catalog.singerLetters({
       area: filterArea.value, type: filterType.value,
     })
+    if (version === lettersVersion) letters.value = list
   } catch { /* 忽略 */ }
 }
 
@@ -876,9 +962,9 @@ function pickLetter(L) {
 }
 
 /** 翻到第 n 页（按当前标签分发）。 */
-function gotoPage(n) {
+function gotoPage(n, force = false) {
   const target = Math.max(1, Math.round(Number(n) || 1))
-  if (loading.value) return
+  if (loading.value && !force) return
   if (tab.value === 'online') return loadOnline(target)
   if (tab.value === 'singers') return loadSingers(target)
   if (tab.value === 'singerSongs') return openSinger(currentSinger.value, target)
@@ -892,14 +978,14 @@ function nextPage() { if (hasMore.value) gotoPage(page.value + 1) }
 
 // 切模式时当前页签可能不存在了（比如从曲库的"歌手"切到在线模式），要挪到默认页
 watch(() => props.sourceMode, (m) => {
+  // 切换数据源后的首次查询必须使用新的 MV 筛选。
+  onlineOnlyMv.value = m === 'online'
   if (!tabs.value.some((t) => t.id === tab.value)) {
     // ⚠️ 必须走 switchTab（它会去 loadHot/loadSingers…）。
     // 直接 `tab.value = 'hot'` 只换了页签、**不加载数据** ——
     // 用户切完数据源会看到一片「没有结果」。
     switchTab(m === 'online' ? 'online' : 'hot')
   }
-  // 在线模式默认搜 MV —— 用户切到在线源就是冲着"不卡的 MV"来的
-  onlineOnlyMv.value = m === 'online'
 })
 
 /**
@@ -927,6 +1013,7 @@ function avatarTint(name) {
 }
 
 function switchTab(id) {
+  invalidateList()
   tab.value = id
   notice.value = ''
   // ⚠️ page / hasMore 都是跨标签共享的状态，切标签必须一起重置：
@@ -963,7 +1050,12 @@ onMounted(async () => {
   // 每页条数 / 封面开关是用户偏好，启动时读一次（hover 时不重复读）
   try {
     const s = await bridge.settings.get()
-    if (PAGE_OPTIONS.includes(Number(s.pageSize))) pageSize.value = Number(s.pageSize)
+    const savedSize = Number(s.pageSize)
+    if (!pageSizeEdited && PAGE_OPTIONS.includes(savedSize) && savedSize !== pageSize.value) {
+      pageSize.value = savedSize
+      // 启动时数据源可能先切换，列表已按旧页大小加载。用保存的页大小重查第 1 页。
+      if (listStartedTab === tab.value && paginated.value) gotoPage(1, true)
+    }
     if (s.showCovers === false) coversEnabled.value = false
   } catch { /* 忽略 */ }
   try {
@@ -982,7 +1074,8 @@ onMounted(async () => {
   await refreshHistory()
   await refreshOnlineSaves()
   await refreshOnlineSources()
-  await loadHot(1)     // ⚠️ 参数是页码不是 reset 布尔值，传 true 会渲染成「第 true 页」
+  // 等待初始化期间，用户可能已经切换了页签/数据源，不能再用默认热榜覆盖。
+  if (listVersion === 0) switchTab(tab.value)
 })
 
 /**
@@ -1068,7 +1161,14 @@ function scrollToSelected() {
 }
 
 function onKey(e) {
+  if (!catalogRoot.value || !catalogRoot.value.getClientRects().length || loading.value || needsCatalogTab.value) return
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return
+  if (e.key === 'PageDown' || e.key === 'PageUp') {
+    e.preventDefault()
+    if (e.key === 'PageDown') nextPage()
+    else prevPage()
+    return
+  }
   const list = currentList.value
   if (!list.length) return
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1078,13 +1178,6 @@ function onKey(e) {
     const next = idx < 0 ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta))
     selectedId.value = list[next].id
     nextTick(scrollToSelected)
-  } else if (e.key === 'PageDown') {
-    // 遥控器/键盘翻页
-    e.preventDefault()
-    nextPage()
-  } else if (e.key === 'PageUp') {
-    e.preventDefault()
-    prevPage()
   } else if (e.key === 'Home' || e.key === 'End') {
     e.preventDefault()
     const idx = e.key === 'Home' ? 0 : list.length - 1
@@ -1100,6 +1193,7 @@ function onKey(e) {
 
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => {
+  invalidateList()
   window.removeEventListener('keydown', onKey)
   offCoverReady?.()
 })

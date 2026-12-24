@@ -8,7 +8,7 @@
  *   - 全程流式处理，1GB 的库不会整体读进内存
  *   - 每个分片独立重试；任一步失败都清理临时文件，绝不动到现有曲库
  *   - 安装用"先备份再改名"，中途断电也不会留下半个 muse.db
- *   - 安装前检查可用空间（解压后大小 + 最大分片 + 余量）
+ *   - 安装前检查可用空间（解压后大小 + 所有未就绪分片 + 余量）
  */
 'use strict';
 
@@ -17,6 +17,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { fileURLToPath } = require('node:url');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 
@@ -29,12 +30,17 @@ const MIN_FREE_MARGIN = 256 * 1024 * 1024; // 留 256MB 余量
 async function openReadStream(source, headers) {
   if (isHttpUrl(source)) {
     const res = await fetch(source, { redirect: 'follow', headers });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      await res.body?.cancel();
+      const error = new Error(`HTTP ${res.status}` + ([401, 403].includes(res.status) ? '：请检查曲库源访问权限或令牌，亦可使用发布者提供的完整本地分片目录。' : ''));
+      error.noRetry = [400, 401, 403, 404, 410].includes(res.status);
+      throw error;
+    }
     if (!res.body) throw new Error('响应没有 body');
     return Readable.fromWeb(res.body);
   }
   const filePath = isFileUrl(source)
-    ? new URL(source).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+    ? fileURLToPath(source)
     : source;
   return fs.createReadStream(filePath);
 }
@@ -90,34 +96,58 @@ async function shardLooksComplete(partPath, shard) {
     return true;
   } catch { return false; }
 }
-/** 下载（或复制）单个分片并校验。 */
+// Windows 防毒扫描/索引可能短暂持有分片；失败时提示实际路径，而不是误报为 MD5。
+async function withFileRetry(action, partPath) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await action(); } catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      if (attempt >= 4) throw Object.assign(new Error(`无法写入或替换分片（${error.code}）：${partPath}。请检查目录权限或是否被其他程序占用后重试。`), { noRetry: true, cause: error });
+      await new Promise(r => setTimeout(r, 150 * attempt));
+    }
+  }
+}
+/** 下载（或复制）单个分片并校验，只有已验证的数据才能成为续传缓存。 */
 async function fetchShard(shard, destPath, onBytes, headers) {
   let lastError = null;
-  for (let attempt = 1; attempt <= DOWNLOAD_RETRIES; attempt++) {
+  let lastBadDigest = null;
+  const staging = destPath + '.partial';
+  let attempt = 0;
+  while (++attempt <= DOWNLOAD_RETRIES) {
     try {
-      await fsp.rm(destPath, { force: true });
-      let written = 0;
-      const out = fs.createWriteStream(destPath);
+      // 先取得有效响应再打开文件，避免 HTTP 失败时留下无主的可写流。
       const src = await openReadStream(shard.source, headers);
-      src.on('data', (chunk) => { written += chunk.length; onBytes?.(written); });
-      await pipeline(src, out);
-
-      const st = await fsp.stat(destPath);
-      if (shard.size >= 0 && st.size !== shard.size) {
-        throw new Error(`分片大小不符: ${st.size} != ${shard.size}`);
+      let written = 0;
+      const md5 = shard.md5 ? crypto.createHash('md5') : null;
+      await pipeline(src, async function* (input) {
+        for await (const chunk of input) {
+          written += chunk.length;
+          md5?.update(chunk);
+          onBytes?.(written);
+          yield chunk;
+        }
+      }, fs.createWriteStream(staging));
+      if (shard.size >= 0 && written !== shard.size) {
+        throw new Error(`分片大小不符: ${written} != ${shard.size}`);
       }
-      if (shard.md5) {
-        const actual = await digestFile(destPath, 'md5');
-        if (actual !== shard.md5) throw new Error(`分片 md5 不符: ${actual} != ${shard.md5}`);
+      if (md5) {
+        const actual = md5.digest('hex');
+        if (actual !== shard.md5) {
+          const msg = `分片 MD5 不符：实际 ${actual}，清单 ${shard.md5}。`;
+          if (actual === lastBadDigest) throw Object.assign(new Error(msg + '重复下载得到相同内容。请核对清单与分片是否为同一版本，或选择发布者提供的完整本地目录。'), { noRetry: true });
+          lastBadDigest = actual;
+          throw new Error(msg);
+        }
       }
-      return st.size;
+      await withFileRetry(() => fsp.rename(staging, destPath), destPath);
+      return written;
     } catch (err) {
       lastError = err;
-      await fsp.rm(destPath, { force: true });
+      await withFileRetry(() => fsp.rm(staging, { force: true }), staging);
+      if (err.noRetry || attempt === DOWNLOAD_RETRIES) break;
       if (attempt < DOWNLOAD_RETRIES) await new Promise((r) => setTimeout(r, 400 * attempt));
     }
   }
-  throw new Error(`分片 ${shard.file} 获取失败（重试 ${DOWNLOAD_RETRIES} 次）: ${lastError?.message}`);
+  throw new Error(`分片 ${shard.file} 获取失败（尝试 ${attempt} 次）: ${lastError?.message}`);
 }
 
 /**
@@ -157,12 +187,21 @@ async function installCatalog(opts) {
     } catch { /* 没有版本文件，继续安装 */ }
   }
 
-  // 空间检查
-  const largest = Math.max(...manifest.files.map((f) => (f.size > 0 ? f.size : 0)));
-  const need = manifest.originalSize + largest + MIN_FREE_MARGIN;
+  // 解压完成前不会删除任何分片。空间紧张时才预验续传缓存，避免普通安装多读一次。
+  // 崩溃留下的解压临时库不会复用，不应占用下一次预检预算。
+  await fsp.rm(tempDb, { force: true });
+  const partFile = f => path.join(partsDir, `part-${String(f.index).padStart(5, '0')}`);
+  const verified = new Set();
+  let need = manifest.originalSize + manifest.files.reduce((n, f) => n + f.size, 0) + MIN_FREE_MARGIN;
   const free = await freeSpace(targetDir);
   if (free !== null && free < need) {
-    throw new Error(`磁盘空间不足：需要 ${human(need)}，可用 ${human(free)}`);
+    for (const f of manifest.files) {
+      if (await shardLooksComplete(partFile(f), f)) {
+        verified.add(f.index);
+        need -= f.size;
+      }
+    }
+    if (free < need) throw new Error(`磁盘空间不足：需要 ${human(need)}，可用 ${human(free)}`);
   }
 
   /**
@@ -178,7 +217,6 @@ async function installCatalog(opts) {
   };
 
   try {
-    await cleanup({ keepParts: true });   // 保留上次没下完的分片
     await fsp.mkdir(partsDir, { recursive: true });
 
     // ── 1. 逐片获取 ──
@@ -186,9 +224,9 @@ async function installCatalog(opts) {
     let doneBytes = 0;
     let resumed = 0;
     for (const shard of manifest.files) {
-      const partPath = path.join(partsDir, `part-${String(shard.index).padStart(5, '0')}`);
+      const partPath = partFile(shard);
       // 断点续传：这片已经下完且 md5 对得上就直接用
-      if (await shardLooksComplete(partPath, shard)) {
+      if (verified.has(shard.index) || await shardLooksComplete(partPath, shard)) {
         resumed++;
         doneBytes += shard.size > 0 ? shard.size : (await fsp.stat(partPath)).size;
         onProgress({

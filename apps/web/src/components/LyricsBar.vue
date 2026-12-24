@@ -14,6 +14,7 @@
     </template>
     <template v-else>
       <div class="placeholder">{{ status }}</div>
+      <div v-if="songId" class="lyric-links"><button class="lyric-bind-link" @click="emit('bind')">导入外挂歌词</button><button class="lyric-bind-link" @click="emit('search')">搜索与选择歌词</button></div>
     </template>
   </div>
 </template>
@@ -21,9 +22,10 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 
-const emit = defineEmits(['line'])
+const emit = defineEmits(['line','availability','bind','search'])
 
 const props = defineProps({
+  revision: { type: Number, default: 0 },
   songId: { type: String, default: '' },
   time: { type: Number, default: 0 },       // 毫秒
   playing: { type: Boolean, default: false },
@@ -33,7 +35,7 @@ const bridge = window.ktv || {}
 const lines = ref([])      // [{ time: 秒, text }]
 const wordLines = ref([])  // 逐字时间轴：[{ time:毫秒, duration, words:[{t,d,text}] }]
 const status = ref('')
-const loadingFor = ref('')
+const loadingFor = ref(0)
 
 /** 解析 LRC。支持一行多个时间标签，也忽略元信息行（[ar:] 之类）。 */
 function parseLrc(text) {
@@ -56,23 +58,26 @@ function parseLrc(text) {
 }
 
 async function load(songId) {
+  const token = ++loadingFor.value
   lines.value = []
+  wordLines.value = []
+  emit('availability', false)
   if (!songId) { status.value = '点歌后显示歌词'; return }
-  loadingFor.value = songId
   status.value = '正在获取歌词…'
   try {
     const r = await bridge.lyrics.get(songId)
-    if (loadingFor.value !== songId) return      // 期间切歌了，丢弃结果
+    if (loadingFor.value !== token) return      // 期间切歌了，丢弃结果
     if (r.ok) {
-      lines.value = parseLrc(r.lrc)
+      lines.value = Array.isArray(r.lines)&&r.lines.length?r.lines.map(row=>({time:row.time/1000,duration:row.duration/1000,explicitEnd:!!row.explicitEnd,text:row.text+(row.translation?' / '+row.translation:'')})):parseLrc(r.lrc)
       wordLines.value = Array.isArray(r.words) ? r.words : []
       status.value = lines.value.length ? '' : '歌词格式无法解析'
+      emit('availability', !!lines.value.length)
     } else {
       wordLines.value = []
       status.value = r.error || '没有歌词'
     }
   } catch (e) {
-    status.value = '歌词获取失败：' + e.message
+    if (loadingFor.value === token) status.value = '歌词获取失败：' + e.message
   }
 }
 
@@ -86,7 +91,10 @@ const currentIndex = computed(() => {
   }
   return idx
 })
-const currentText = computed(() => (currentIndex.value >= 0 ? lines.value[currentIndex.value].text : ''))
+const currentText = computed(() => {
+ const line=lines.value[currentIndex.value];if(!line)return '';
+ return line.explicitEnd&&props.time/1000>=line.time+line.duration?'':line.text;
+})
 
 /**
  * 当前这一行的**逐字**时间轴。拿不到（老缓存/平台没提供）就返回 null，
@@ -100,7 +108,7 @@ const currentWords = computed(() => {
     if (L.time <= t) best = L
     else break
   }
-  if (!best) return null
+  if (!best || !currentText.value || best.time!==Math.round((lines.value[currentIndex.value]?.time||0)*1000)) return null
   // 这一行过去太久就不显示了，避免和"当前行"错位
   const end = best.time + (best.duration || 5000)
   return t > end + 1500 ? null : best
@@ -121,7 +129,7 @@ const nextText = computed(() => {
   return n < lines.value.length ? lines.value[n].text : ''
 })
 
-watch(() => props.songId, (id) => load(id), { immediate: true })
+watch(() => [props.songId, props.revision], ([id]) => load(id), { immediate: true })
 // 把当前歌词行抛给上层 —— 上层会把它送进 libVLC marquee 画到视频画面上
 watch(currentText, (t) => emit('line', t || ''), { immediate: true })
 </script>
@@ -164,4 +172,6 @@ watch(currentText, (t) => emit('line', t || ''), { immediate: true })
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
 }
 .placeholder { font-size: 13px; }
+.lyric-links { display:flex; gap:18px; }
+.lyric-bind-link { color: var(--focus); background: transparent; border: 0; font-size: 13px; cursor: pointer; text-decoration: underline; }
 </style>

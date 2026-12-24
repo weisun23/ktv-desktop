@@ -15,6 +15,7 @@
       </template>
     </div>
 
+    <div v-if="actionNotice" class="action-notice" role="status">{{ actionNotice }}</div>
     <div class="list">
       <!-- 已点 -->
       <template v-if="section === 'queue'">
@@ -124,9 +125,9 @@
             <span v-else class="avatar avatar-none" :style="{ background: avatarTint(s.name) }">{{ (s.name || '?').slice(0, 1) }}</span>
           </span>
           <span class="name">{{ s.name }}</span>
-          <span class="singer"><span class="singer-name">{{ s.singer || '—' }}</span><i class="source-badge" :title="sourceTitle(s)">{{ sourceLabel(s) }}</i></span>
+          <span class="singer"><span class="singer-name">{{ s.singer || '—' }}</span><i class="source-badge" :title="s.unavailable || sourceTitle(s)">{{ s.unavailable ? '不可用' : sourceLabel(s) }}</i></span>
           <span class="actions">
-            <button @click="orderRow(s)">点歌</button>
+            <button @click="orderRow(s)" :disabled="s.unavailable || isQueued(s.id)" :title="s.unavailable || '点歌'">点歌</button>
             <button class="ord" :disabled="!canMoveIn(favorites, s.id, -1)" @click="moveFavorite(s.id, -1)" title="上移一位"><Icon name="arrow-up" :size="13" /></button>
             <button class="ord" :disabled="!canMoveIn(favorites, s.id, 1)" @click="moveFavorite(s.id, 1)" title="下移一位"><Icon name="arrow-down" :size="13" /></button>
             <button @click="unfavorite(s.id)">取消</button>
@@ -153,9 +154,9 @@
               <span v-else class="avatar avatar-none" :style="{ background: avatarTint(s.name) }">{{ (s.name || '?').slice(0, 1) }}</span>
             </span>
             <span class="name">{{ s.name }}</span>
-            <span class="singer">{{ s.singer || '—' }}</span>
+            <span class="singer"><span class="singer-name">{{ s.singer || '—' }}</span><i v-if="s.unavailable" class="source-badge" :title="s.unavailable">不可用</i></span>
             <span class="actions">
-              <button @click="orderById(s.id)">点歌</button>
+              <button @click="orderRow(s)" :disabled="s.unavailable || isQueued(s.id)" :title="s.unavailable || '点歌'">点歌</button>
               <button class="ord" :disabled="!canMoveIn(playlistSongs, s.id, -1)" @click="moveInPlaylist(s.id, -1)" title="上移一位"><Icon name="arrow-up" :size="13" /></button>
               <button class="ord" :disabled="!canMoveIn(playlistSongs, s.id, 1)" @click="moveInPlaylist(s.id, 1)" title="下移一位"><Icon name="arrow-down" :size="13" /></button>
               <button @click="removeFromPlaylist(s.id)">移出</button>
@@ -213,7 +214,7 @@ const props = defineProps({
   queuedIds: { type: Array, default: () => [] },
   currentId: { type: String, default: '' },
 })
-const emit = defineEmits(['order', 'playNow', 'top', 'remove', 'next', 'favorite', 'changed', 'addToPlaylist'])
+const emit = defineEmits(['order', 'orderNext', 'playNow', 'top', 'remove', 'next', 'favorite', 'changed', 'addToPlaylist'])
 
 // 浏览器里预览界面时的降级（Electron 里走 window.ktv）
 const bridge = window.ktv || {
@@ -234,6 +235,8 @@ const favorites = ref([])
 const playlists = ref([])
 const currentPlaylist = ref(null)
 const playlistSongs = ref([])
+const actionNotice = ref('')
+let playlistLoadSeq = 0
 
 /**
  * 分页：每次渲染 PAGE 条。
@@ -375,11 +378,23 @@ async function loadSongs(ids) {
           id: String(id), platformId: it.id, name: it.title, singer: it.artist,
           lang: '', accomp: 0, online: true, platform: it.platform,
           mvId: it.mvId, cover: it.cover, duration: it.duration,
+          unavailable: it.platform === 'netease' && (!/^\d+$/.test(String(it.id || '')) || (it.mvId && !/^\d+$/.test(String(it.mvId))))
+            ? '曲目编号不完整，无法核对身份，请重新搜索添加' : '',
         })
       }
     } catch { /* 忽略 */ }
   }
-  return list.map((id) => byId.get(String(id))).filter(Boolean)
+  return list.map((id) => {
+    const row = byId.get(String(id))
+    if (row) return row
+    // 在线收藏的元数据可能已被移除。保留歌单原 ID 供用户移出，
+    // 不把该 ID 当作本地曲库 ID，也不猜测另一平台的曲目。
+    if (String(id).startsWith('online:')) return {
+      id: String(id), name: '在线曲目（信息缺失）', singer: '请重新搜索添加',
+      online: true, unavailable: '在线曲目信息缺失，请重新搜索添加',
+    }
+    return null
+  }).filter(Boolean)
 }
 
 function avatarTint(name) {
@@ -437,7 +452,10 @@ function onlineTaskLabel(q) {
   if (t.phase === 'queued') return '排队缓存…'
   if (t.phase === 'resolving') return '解析中…'
   if (t.phase === 'downloading') return '下载中'
-  if (t.phase === 'streaming') return '在线播放中'
+  if (t.phase === 'checking') return '检查本地缓存…'
+  if (t.phase === 'local-replacement') return '本地授权替代 · 播放中'
+  if (t.phase === 'unverified') return '已有缓存 · 尚未完全核验'
+  if (t.phase === 'streaming') return t.cacheFallback ? '在线播放中 · 已忽略不可用缓存' : '在线播放中'
   if (t.phase === 'hls') return '在线播放中 · HLS'
   if (t.phase === 'done') return q.status === 'playing' ? '已缓存 · 播放中' : '已缓存，待播放'
   if (t.phase === 'failed') return '缓存失败'
@@ -466,7 +484,7 @@ async function refreshAll() {
 }
 
 // 换分区、进/出歌单都要回到第一页，否则会带着上一页的页码
-watch(() => [props.section, currentPlaylist.value], () => { page.value = 1 })
+watch(() => [props.section, currentPlaylist.value], () => { page.value = 1; actionNotice.value = '' })
 // 数据变短时（比如删到不足一页）把页码拉回有效范围，否则会停在空白页
 watch([currentRows, totalPages], () => { if (page.value > totalPages.value) page.value = totalPages.value })
 
@@ -516,7 +534,10 @@ async function onDrop(targetId, kind) {
   try {
     if (kind === 'queue') { await bridge.queue.moveTo(from, String(targetId)); await refreshQueue() }
     else if (kind === 'favorites') { await bridge.favorites.moveTo(from, String(targetId)); await refreshFavorites(); emit('changed') }
-    else if (kind === 'playlist') { playlistSongs.value = await bridge.playlists.moveTo(currentPlaylist.value, from, String(targetId)) }
+    else if (kind === 'playlist' && currentPlaylist.value) {
+      const name = currentPlaylist.value
+      await updatePlaylistRows(name, bridge.playlists.moveTo(name, from, String(targetId)))
+    }
   } catch { /* 忽略 */ }
 }
 
@@ -530,7 +551,8 @@ async function moveFavorite(songId, delta) {
   emit('changed')
 }
 async function moveInPlaylist(songId, delta) {
-  playlistSongs.value = await bridge.playlists.move(currentPlaylist.value, songId, delta)
+  const name = currentPlaylist.value
+  if (name) await updatePlaylistRows(name, bridge.playlists.move(name, songId, delta))
 }
 
 function onlinePayload(row) {
@@ -544,26 +566,48 @@ function onlinePayload(row) {
   }
 }
 
-async function orderRow(row) {
-  const id = row?.songId || row?.id
-  if (row?.platform && row?.platformId && !isQueued(id)) {
-    const r = await bridge.queue.orderOnline(onlinePayload(row), {})
-    if (r?.duplicate) return
-    emit('changed')
+async function runOnlineRow(row, opts = {}) {
+  // 来自在线源的条目必须有原平台与 ID。即使信息丢失，也不能回退为本地查询。
+  if (row.unavailable || !row.platform || !row.platformId) {
+    actionNotice.value = row.unavailable || '在线曲目信息缺失，请重新搜索添加'
     return
   }
+  actionNotice.value = ''
+  try {
+    const r = await bridge.queue.orderOnline(onlinePayload(row), opts)
+    if (!r?.ok) {
+      actionNotice.value = r?.message || r?.error || '在线点歌失败'
+      return
+    }
+    actionNotice.value = r.preparing ? '已加入已点，正在准备播放…' : '已加入已点'
+    emit('changed')
+    await refreshQueue().catch(() => {})
+  } catch (e) { actionNotice.value = e.message || '在线点歌失败' }
+}
+
+function isOnlineRow(row) {
+  return row?.online || !!row?.platform || String(row?.songId || row?.id || '').startsWith('online:')
+}
+
+async function orderRow(row) {
+  const id = row?.songId || row?.id
+  if (!id || isQueued(id)) return
+  if (isOnlineRow(row)) return runOnlineRow(row)
   emit('order', id)
 }
 
 async function orderNextRow(row) {
   const id = row?.songId || row?.id
-  if (row?.platform && row?.platformId && !isQueued(id)) {
-    const r = await bridge.queue.orderOnline(onlinePayload(row), { next: true })
-    if (r?.duplicate) return
-    emit('changed')
-    return
-  }
+  if (!id || isQueued(id)) return
+  if (isOnlineRow(row)) return runOnlineRow(row, { next: true })
   emit('orderNext', id)
+}
+
+function playNowRow(row) {
+  const id = row?.songId || row?.id
+  if (!id) return
+  if (isOnlineRow(row)) return runOnlineRow(row, { playNow: true })
+  playNowById(id)
 }
 
 function orderById(songId) {
@@ -573,12 +617,12 @@ function orderById(songId) {
 function playNowById(songId) { emit('playNow', songId) }
 
 /** 右键菜单：已点的歌禁用点歌项。 */
-function menuItems(songId) {
+function menuItems(songId, unavailable = false) {
   const queued = isQueued(songId)
   return [
-    { action: 'playNow', label: '立即唱' },
-    { action: 'order', label: '点歌', disabled: queued },
-    { action: 'orderNext', label: '下一首播放', disabled: queued },
+    { action: 'playNow', label: '立即唱', disabled: !!unavailable },
+    { action: 'order', label: '点歌', disabled: queued || !!unavailable },
+    { action: 'orderNext', label: '下一首播放', disabled: queued || !!unavailable },
     { action: 'favorite', label: isFavorite(songId) ? '取消收藏' : '收藏' },
     { action: 'playlist', label: '加入歌单' },
   ]
@@ -616,15 +660,24 @@ function showHistoryMenu(event, h) {
   })
 }
 
+async function bindRowAudio(row) {
+  try {
+    actionNotice.value = '请选择相同录音的本地音频…'
+    const r = await bridge.online.bindLocalAudio(onlinePayload(row))
+    actionNotice.value = r.ok ? '已绑定本地音频。' : (r.canceled ? '已取消。' : r.error || '绑定失败。')
+  } catch (e) { actionNotice.value = '绑定失败：' + e.message }
+}
 function showSongMenu(event, s) {
-  menu.value?.open(event, menuItems(s.id), {
+  menu.value?.open(event, [...menuItems(s.id, s.unavailable),
+    ...(s.platform === 'netease' && !s.mvId && !s.unavailable ? [{action:'bindLocalAudio',label:'为此曲绑定本地音频'}] : [])], {
     title: `${s.name}${s.singer ? ' - ' + s.singer : ''}`,
     onPick: (a) => {
-      if (a === 'playNow') playNowById(s.id)
+      if (a === 'playNow') playNowRow(s)
       else if (a === 'order') orderRow(s)
       else if (a === 'orderNext') orderNextRow(s)
       else if (a === 'favorite') emit('favorite', s.id)
       else if (a === 'playlist') emit('addToPlaylist', s)
+      else if (a === 'bindLocalAudio') bindRowAudio(s)
     },
   })
 }
@@ -642,14 +695,26 @@ async function deletePlaylist(name) {
   playlists.value = await bridge.playlists.remove(name)
 }
 
+async function updatePlaylistRows(name, idsPromise) {
+  const seq = ++playlistLoadSeq
+  try {
+    // IPC 返回的是字符串 ID[]，列表必须经相同的元数据装载入口还原成行对象。
+    const rows = await loadSongs(await idsPromise)
+    if (seq === playlistLoadSeq && currentPlaylist.value === name) playlistSongs.value = rows
+  } catch (e) {
+    if (seq === playlistLoadSeq && currentPlaylist.value === name) actionNotice.value = e.message || '歌单更新失败'
+  }
+}
+
 async function openPlaylist(name) {
   currentPlaylist.value = name
-  playlistSongs.value = await loadSongs(await bridge.playlists.songs(name))
+  playlistSongs.value = []
+  await updatePlaylistRows(name, bridge.playlists.songs(name))
 }
 
 async function removeFromPlaylist(songId) {
-  await bridge.playlists.removeSong(currentPlaylist.value, songId)
-  await openPlaylist(currentPlaylist.value)
+  const name = currentPlaylist.value
+  if (name) await updatePlaylistRows(name, bridge.playlists.removeSong(name, songId))
 }
 
 async function clearQueue() {
@@ -704,6 +769,7 @@ defineExpose({ refreshAll, refreshQueue })
 .toolbar .spacer { flex: 1; }
 .toolbar button { padding: 5px 10px; font-size: 12px; }
 .crumb { font-size: 12px; color: var(--dim); }
+.action-notice { padding: 6px 12px; font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
 
 .list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 10px; }
 

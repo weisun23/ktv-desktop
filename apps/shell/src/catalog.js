@@ -44,11 +44,15 @@ class CatalogService {
     this.base = null;
     this.ready = false;
     this.lastError = null;
+    this.starting = null;
+    this.generation = 0;
   }
 
   /** 启动服务并等待就绪。失败时抛出可读错误。 */
   start(timeoutMs = 30000) {
     if (this.ready) return Promise.resolve(this);
+    if (this.starting) return this.starting;
+    const generation = ++this.generation;
     if (!fs.existsSync(this.dbPath)) {
       return Promise.reject(new Error(
         `未找到曲库数据库：${this.dbPath}\n` +
@@ -64,6 +68,7 @@ class CatalogService {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env },
       });
+      this.child = child;
       let settled = false;
       let buf = '';
       const timer = setTimeout(() => {
@@ -74,6 +79,7 @@ class CatalogService {
       }, timeoutMs);
 
       child.stdout.on('data', (d) => {
+        if (settled || this.generation !== generation) return;
         buf += d.toString();
         const m = /KTV_CATALOG_READY (\{.*\})/.exec(buf);
         if (m && !settled) {
@@ -85,23 +91,31 @@ class CatalogService {
           resolve(this);
         }
       });
-      child.stderr.on('data', (d) => { this.lastError = d.toString().trim(); });
+      child.stderr.on('data', (d) => { if (this.child === child) this.lastError = d.toString().trim(); });
       child.on('error', (err) => {
         if (settled) return;
         settled = true; clearTimeout(timer); reject(err);
       });
       child.on('exit', (code) => {
+        if (this.child === child) {
+          this.child = null;
+          this.base = null;
+          this.ready = false;
+          if (settled) this.lastError = '曲库服务已退出：' + code;
+        }
         if (settled) return;
         settled = true; clearTimeout(timer);
         reject(new Error(`曲库服务退出 code=${code}${this.lastError ? ' ' + this.lastError : ''}`));
       });
     });
 
-    return tryStart(['--experimental-sqlite', '--no-warnings']).catch((err) => {
+    this.starting = tryStart(['--experimental-sqlite', '--no-warnings']).catch((err) => {
+      if (this.generation !== generation) throw err;
       // Node 24+ 不认 --experimental-sqlite，去掉标志再试一次
       if (/bad option|unknown option|not allowed/i.test(err.message)) return tryStart([]);
       throw err;
-    });
+    }).finally(() => { if (this.generation === generation) this.starting = null; });
+    return this.starting;
   }
 
   async _get(pathname, params) {
@@ -110,7 +124,7 @@ class CatalogService {
     for (const [k, v] of Object.entries(params || {})) {
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
     }
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
     if (!res.ok) throw new Error(`曲库查询失败 HTTP ${res.status}: ${pathname}`);
     return res.json();
   }
@@ -119,7 +133,8 @@ class CatalogService {
   languages() { return this._get('/languages').then((r) => r.languages); }
   hot(opts) { return this._get('/songs/hot', opts); }
   search(opts) { return this._get('/songs/search', { q: opts.keyword, lang: opts.lang, limit: opts.limit, offset: opts.offset }); }
-  songById(id) { return this._get('/songs/' + encodeURIComponent(id)); }
+  searchLyrics(opts) { return this._get('/songs/lyrics-search', { q: opts.keyword, limit: opts.limit, offset: opts.offset }); }
+  songById(id, withLyrics = false) { return this._get('/songs/' + encodeURIComponent(id), withLyrics ? { lyrics: 1 } : {}); }
   /**
    * 批量取曲目（收藏/歌单/已唱列表用）。
    * 逐个 songById 的话 200 首要 200 次往返，实测要等好几秒。
@@ -130,6 +145,7 @@ class CatalogService {
     if (!list.length) return [];
     const res = await fetch(this.base + '/songs/batch', {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: list }),
     });
@@ -145,6 +161,8 @@ class CatalogService {
   songsBySinger(id, opts) { return this._get(`/singers/${encodeURIComponent(id)}/songs`, opts).then((r) => r.songs); }
 
   stop() {
+    this.generation++;
+    this.starting = null;
     if (this.child) {
       try { this.child.kill(); } catch { /* 已退出 */ }
       this.child = null;

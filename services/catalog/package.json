@@ -8,7 +8,8 @@
   "scripts": {
     "install:db": "node --experimental-sqlite --no-warnings src/cli.js",
     "serve": "node --experimental-sqlite --no-warnings src/server.js",
-    "test": "node --experimental-sqlite --no-warnings test/db-test.js",
+    "test:install": "node --test test/install-test.js test/first-run-fixture-test.js",
+    "test": "npm run test:install && node --experimental-sqlite --no-warnings test/db-test.js",
     "test:server": "node --experimental-sqlite --no-warnings test/server-test.js"
   }
 }

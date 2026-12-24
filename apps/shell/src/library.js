@@ -13,8 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-/** 可播放的媒体扩展名 */
-const MEDIA_EXTENSIONS = new Set(['.ts', '.mp4', '.mkv', '.avi', '.mov', '.mpg', '.mpeg', '.flv', '.webm', '.mp3', '.flac', '.wav', '.m4a', '.aac']);
+const { MEDIA_EXTENSIONS, isMediaAvailable } = require('./cache-readiness');
 
 /**
  * @typedef {Object} Song
@@ -55,6 +54,7 @@ function scanLibrary(dir) {
     const ext = path.extname(entry.name).toLowerCase();
     if (!MEDIA_EXTENSIONS.has(ext)) continue;
     const full = path.join(dir, entry.name);
+    if (!isMediaAvailable(full)) continue;
     try {
       out.push(toSong(full, fs.statSync(full)));
     } catch {
@@ -82,7 +82,7 @@ function resolveLocalMedia(mediaRoot, filename) {
   const safe = path.basename(String(filename));
   const full = path.join(mediaRoot, safe);
   try {
-    return fs.statSync(full).isFile() ? full : null;
+    return isMediaAvailable(full) ? full : null;
   } catch {
     return null;
   }
@@ -98,7 +98,9 @@ function listLocalFilenames(mediaRoot) {
   const out = new Set();
   if (!mediaRoot || !fs.existsSync(mediaRoot)) return out;
   try {
-    for (const name of fs.readdirSync(mediaRoot)) out.add(name.toLowerCase());
+    for (const name of fs.readdirSync(mediaRoot)) {
+      if (isMediaAvailable(path.join(mediaRoot, name))) out.add(name.toLowerCase());
+    }
   } catch { /* 目录不可读 */ }
   return out;
 }

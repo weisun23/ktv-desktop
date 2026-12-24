@@ -94,8 +94,8 @@ async function searchNetease(keyword, opts = {}, ctx = {}) {
       title: s.name || '',
       artist: (s.ar || []).map((a) => a.name).join('/'),
       duration: Math.round((s.dt || 0) / 1000),
-      hasMv: Number(s.mv) > 0,
-      mvId: Number(s.mv) > 0 ? String(s.mv) : null,
+      hasMv: Number(s.mv || s.mvid) > 0,
+      mvId: Number(s.mv || s.mvid) > 0 ? String(s.mv || s.mvid) : null,
       album: s.al?.name || '',
       cover: httpsUrl(s.al?.picUrl),
     }));
@@ -244,8 +244,8 @@ async function hotNetease(opts = {}, ctx = {}) {
       title: s.name || '',
       artist: (s.ar || s.artists || []).map((a) => a.name).join('/'),
       duration: Math.round((s.dt || s.duration || 0) / 1000),
-      hasMv: Number(s.mv) > 0,
-      mvId: Number(s.mv) > 0 ? String(s.mv) : null,
+      hasMv: Number(s.mv || s.mvid) > 0,
+      mvId: Number(s.mv || s.mvid) > 0 ? String(s.mv || s.mvid) : null,
       album: s.al?.name || s.album?.name || '',
       cover: httpsUrl(s.al?.picUrl || s.album?.picUrl),
     }));

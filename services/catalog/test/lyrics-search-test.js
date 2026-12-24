@@ -1,0 +1,25 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');
+const {MuseCatalog}=require('../src/db'),{createServer}=require('../src/server');
+test('local owned lyric search route excludes empty/deleted and returns only song identity before explicit read',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'ktv-owned-catalog-fixture-'));
+ const p=path.join(root,'muse.db'),db=new DatabaseSync(p);
+ db.exec(`CREATE TABLE songs(id TEXT,name TEXT,name_cap TEXT,name_full TEXT,name_trim TEXT,lang TEXT,filename TEXT,filename_prefix TEXT,accomp INTEGER,hot_score INTEGER,local_hot_score INTEGER,rec_score INTEGER,cloud_url TEXT,lyrics TEXT,singer_names TEXT,deleted_at TEXT);
+ CREATE TABLE singers(id TEXT,name TEXT);CREATE TABLE song_singer_relations(song_id TEXT,singer_id TEXT);`);
+ const stmt=db.prepare('INSERT INTO songs(id,name,name_trim,singer_names,lyrics,deleted_at) VALUES(?,?,?,?,?,?)');
+ stmt.run('correct','Fixture Live','Fixture Live','Fixture Artist','[00:01.00]FICTIONAL CUE',null);
+ stmt.run('empty','Fixture Live','Fixture Live','Fixture Artist','',null);
+ stmt.run('deleted','Fixture Live','Fixture Live','Fixture Artist','[00:01.00]OTHER','2020-01-01');
+ stmt.run('wrong','Different','Different','Fixture Artist','[00:01.00]UNRELATED',null);
+ db.close();
+ const cat=new MuseCatalog(p).open(),server=createServer(cat);
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ t.after(async()=>{await new Promise(r=>{server.close(r);server.closeAllConnections()});cat.close();await fs.rm(root,{recursive:true,force:true})});
+ const url='http://127.0.0.1:'+server.address().port;
+ const r=await(await fetch(url+'/songs/lyrics-search?q=Fixture')).json();
+ assert.deepEqual(r.songs.map(x=>x.id),['correct']);
+ assert.ok(!JSON.stringify(r).includes('FICTIONAL CUE'));
+ assert.equal(r.songs[0].hasLyrics,true);
+ const details=await(await fetch(url+'/songs/correct?lyrics=1')).json();
+ assert.equal(details.lyrics,'[00:01.00]FICTIONAL CUE');
+});

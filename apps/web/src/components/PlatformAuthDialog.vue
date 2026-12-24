@@ -20,7 +20,7 @@
             >
               <span class="dot" :class="{ on: status[p.id]?.loggedIn }"></span>
               <span class="pname">{{ p.label }}</span>
-              <span class="pstate">{{ status[p.id]?.loggedIn ? '已登录' : '未登录' }}</span>
+              <span class="pstate">{{ credentialLabel(status[p.id]) }}</span>
             </button>
           </aside>
 
@@ -28,13 +28,13 @@
             <div class="head">
               <h3>{{ current?.label || '平台' }}</h3>
               <span class="state" :class="{ on: status[selected]?.loggedIn }">
-                {{ status[selected]?.loggedIn ? '已登录' : '未登录' }}
+                {{ credentialLabel(status[selected]) }}
               </span>
             </div>
-            <p class="hint">登录后可以搜索并播放该平台曲目；未登录仍可浏览热门榜和搜索结果。</p>
+            <p class="hint">登录仅保存官方平台身份；歌曲、会员、地区和版权权限仍由平台决定。网易无 MV 的条目当前仅支持用户绑定已有本地音频。</p>
 
             <div class="actions">
-              <button class="primary" :disabled="busy" @click="openLogin">扫码登录</button>
+              <button class="primary" :disabled="busy" @click="openLogin">打开平台官网登录</button>
               <button :disabled="busy || !status[selected]?.loggedIn" @click="logout">退出登录</button>
             </div>
 
@@ -69,6 +69,11 @@ const message = ref('')
 const messageError = ref(false)
 let timer = null
 
+function credentialLabel(s) {
+  if (s?.credentialState === 'expired' || s?.needsRelogin) return '需重新登录'
+  if (s?.loggedIn) return '已保存凭证'
+  return '未登录'
+}
 const current = computed(() => platforms.value.find((p) => p.id === selected.value) || { id: selected.value, label: selected.value })
 
 async function refresh() {
@@ -82,12 +87,12 @@ async function refresh() {
 }
 
 async function openLogin() {
-  busy.value = true; message.value = ''
+  busy.value = true; message.value = '请在平台官网内扫码或按其提供的方式完成登录，最多等待 3 分钟。'; messageError.value = false
   try {
     const r = await bridge.auth.openLogin(selected.value)
     if (r?.ok) {
       messageError.value = false
-      message.value = r.alreadyOpen ? '登录窗口已经打开' : '登录成功，凭证已保存'
+      message.value = r.alreadyOpen ? '登录窗口已经打开' : '已保存平台登录凭证，有效权益仍由平台确认'
       await refresh(); emit('changed')
     } else {
       messageError.value = true

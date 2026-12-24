@@ -78,6 +78,9 @@ function createServer(catalog) {
         const ids = body?.ids || String(q.get('ids') || '').split(',').filter(Boolean);
         return json(res, 200, { songs: catalog.songsByIds(ids) });
       }
+      if (p === '/songs/lyrics-search' && req.method === 'GET') {
+        return json(res, 200, catalog.searchLyrics({ keyword: q.get('q'), limit, offset }));
+      }
       if (p === '/songs/search') {
         return json(res, 200, catalog.searchSongs({ keyword: q.get('q'), lang: q.get('lang'), limit, offset }));
       }
@@ -102,7 +105,7 @@ function createServer(catalog) {
       }
       m = /^\/songs\/([^/]+)$/.exec(p);
       if (m) {
-        const song = catalog.songById(decodeURIComponent(m[1]));
+        const song = catalog.songById(decodeURIComponent(m[1]), q.get('lyrics') === '1');
         return song ? json(res, 200, song) : json(res, 404, { error: 'SONG_NOT_FOUND' });
       }
       m = /^\/singers\/([^/]+)\/songs$/.exec(p);

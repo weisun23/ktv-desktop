@@ -14,9 +14,9 @@
  */
 'use strict';
 
-const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const { fileURLToPath } = require('node:url');
 
 /** 判断字符串是否为 http(s) URL */
 function isHttpUrl(value) {
@@ -42,17 +42,21 @@ function resolveSource(manifestSource, file) {
  * @returns {Promise<{raw:object, source:string, version:string, originalSize:number,
  *   compressedSize:number, sha256:string, files:{file:string,size:number,md5:string}[]}>}
  */
-async function loadManifest(source, headers) {
+async function loadManifest(source, headers, signal) {
   if (!source) throw new Error('未指定曲库清单来源');
 
   let text;
   if (isHttpUrl(source)) {
-    const res = await fetch(source, { redirect: 'follow', headers });
-    if (!res.ok) throw new Error(`清单请求失败 HTTP ${res.status}: ${source}`);
+    const res = await fetch(source, { redirect: 'follow', headers, signal });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`清单请求失败 HTTP ${res.status}`);
+    }
     text = await res.text();
   } else {
-    const filePath = isFileUrl(source) ? new URL(source).pathname.replace(/^\/([A-Za-z]:)/, '$1') : source;
-    text = await fsp.readFile(filePath, 'utf8');
+    source = isFileUrl(source) ? fileURLToPath(source) : source;
+    if ((await fsp.stat(source)).isDirectory()) source = path.join(source, 'manifest.json');
+    text = await fsp.readFile(source, 'utf8');
   }
 
   let raw;

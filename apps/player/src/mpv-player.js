@@ -216,6 +216,9 @@ class MpvPlayer extends EventEmitter {
     this._endError = null;
     this._eof = false;
     this._pendingSeek = 0;
+    this._subRevision = 0;
+    this._subAppliedRevision = -1;
+    this._subSourceEpoch = 0;
     this._loaded = false;      // 当前片源是否已经 file-loaded
     this._loadWaiters = [];
     this._accompFile = null;   // 外挂的分离伴奏文件
@@ -378,6 +381,8 @@ class MpvPlayer extends EventEmitter {
     this.proc = null;
     this._ready = null;
     this._subId = null;      // 新进程没有旧字幕轨，别留着一个失效的 id
+    this._subAppliedRevision = -1;
+    this._subSourceEpoch += 1;
     this._accompAid = null;  // 外挂音轨同理
     this._loaded = false;
     for (const w of this._loadWaiters.splice(0)) w(false);
@@ -406,6 +411,8 @@ class MpvPlayer extends EventEmitter {
     // 默认连"想要哪条"也清掉 —— 否则上一首的歌词会挂到新的一首上（时间轴全错）。
     // 但**原伴唱切换是同一首歌换文件**，歌词必须留着，调用方传 keepSubtitles: true。
     this._subId = null;
+    this._subAppliedRevision = -1;
+    this._subSourceEpoch += 1;
     if (!opts.keepSubtitles) this._subFile = null;
     // 换片源会丢掉外挂音轨（和字幕同理）；伴奏由调用方在片源就绪后重新挂
     this._accompAid = null;
@@ -536,43 +543,57 @@ class MpvPlayer extends EventEmitter {
    */
   async setSubtitleFile(file) {
     this._subFile = file || null;
-    await this._applySubtitle();
+    // The ASS generated for one song is deliberately rewritten at the same path.
+    // A new explicit apply is a revision, even if the path is unchanged.
+    this._subRevision += 1;
+    return this._applySubtitle();
   }
 
   /**
-   * 把 _subFile 真正挂到 mpv 上。
-   *
-   * ⚠️ 这里必须能被**反复调用**：
-   *   1. 点歌那一刻歌词可能比播放器先就绪（mpv 进程都还没起来，ipc 为 null）——
-   *      老写法直接 return，字幕就永远不显示了，用户看到的是"有些歌没歌词"；
-   *   2. loadfile 换片源会把外挂字幕一起丢掉，换完必须重新挂。
-   * 所以"想要哪条字幕"记在 _subFile 里，谁就绪谁负责再调一次。
+   * Reconcile the newest requested track after file-loaded. Coalesce concurrent
+   * requests, but do not lose a later bind / clear while an older IPC call runs.
    */
   async _applySubtitle() {
-    // load() 与 file-loaded 事件都会调这里，加个在途保护，免得同一条字幕挂两遍
+    if (!this.ipc || !this._loaded) return false; // file-loaded will retry
     if (this._subApplying) return this._subApplying;
-    this._subApplying = this._applySubtitleNow().finally(() => { this._subApplying = null; });
+    this._subApplying = (async () => {
+      while (this.ipc && this._loaded) {
+        const epoch = this._subSourceEpoch, revision = this._subRevision;
+        const applied = await this._applySubtitleNow(epoch, revision, this._subFile || null);
+        if (epoch === this._subSourceEpoch && revision === this._subRevision) return applied;
+      }
+      return false;
+    })().finally(() => { this._subApplying = null; });
     return this._subApplying;
   }
 
-  async _applySubtitleNow() {
-    const want = this._subFile || null;
-    if (!this.ipc) return;                 // 进程还没起来，_ensureProc / load 会再调
-    if (!want) {
-      if (this._subId != null) {
-        try { await this.ipc.send(['sub-remove', this._subId]); } catch { /* 忽略 */ }
-        this._subId = null;
-      }
-      return;
+  async _applySubtitleNow(epoch, revision, want) {
+    const ipc = this.ipc;
+    const current = () => this.ipc === ipc && this._loaded && this._subSourceEpoch === epoch;
+    if (!ipc || !current()) return false;
+    if (this._subAppliedRevision === revision && (want ? this._subId != null : this._subId == null)) return true;
+    if (this._subId != null) {
+      try { await ipc.send(['sub-remove', this._subId]); }
+      catch { /* already removed by mpv */ }
+      if (!current()) return false;
+      this._subId = null;
     }
-    if (this._subId != null) return;       // 已经挂着同一条了
-    await this.ipc.send(['sub-add', want, 'select']);
-    // mpv 不回传新字幕的 id，从 track-list 里按文件名认回来，方便之后精确移除
-    const list = await this.ipc.getProp('track-list');
+    if (!want) {
+      this._subAppliedRevision = revision;
+      return true;
+    }
+    // Do not publish the previous desire if it was superseded while removing.
+    if (this._subRevision !== revision) return false;
+    await ipc.send(['sub-add', want, 'select']);
+    if (!current()) return false;
+    const list = await ipc.getProp('track-list');
+    if (!current()) return false;
     const base = String(want).split(/[\\/]/).pop();
-    const mine = (list || []).find((t) => t.type === 'sub' && t.external
-      && String(t['external-filename'] || '').split(/[\\/]/).pop() === base);
+    const mine = (list || []).filter((t) => t.type === 'sub' && t.external
+      && String(t['external-filename'] || '').split(/[\\/]/).pop() === base).pop();
     this._subId = mine ? mine.id : null;
+    this._subAppliedRevision = this._subId != null ? revision : -1;
+    return this._subId != null;
   }
 
   supportsAssLyrics() { return true; }

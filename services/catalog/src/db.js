@@ -133,6 +133,20 @@ class MuseCatalog {
     return { songs: rows.slice(0, limit).map(toSong), hasMore: rows.length > limit };
   }
 
+  // Search only metadata for tracks with existing owned local timed text;
+  // lyric contents leave the catalog only after selecting an exact ID.
+  searchLyrics(opts = {}) {
+    const keyword=String(opts.keyword||'').trim().slice(0,200);
+    if(!keyword)return {songs:[],hasMore:false};
+    const {limit,offset}=clampPage(opts.limit,opts.offset);
+    const like='%'+keyword+'%';
+    const sql=`SELECT ${SONG_COLUMNS} FROM songs s WHERE s.deleted_at IS NULL
+      AND s.lyrics IS NOT NULL AND length(s.lyrics)>0 AND length(s.lyrics)<=1048576
+      AND (s.name LIKE ? OR s.name_trim LIKE ?) ${RECOMMEND_ORDER} LIMIT ? OFFSET ?`;
+    const rows=this._stmt(sql).all(like,like,limit+1,offset);
+    return {songs:rows.slice(0,limit).map(toSong),hasMore:rows.length>limit};
+  }
+
   /**
    * 搜索结果总数。
    * ⚠️ 很慢：带歌手 EXISTS 条件时无法走索引，66k 结果约 4s。
@@ -193,9 +207,11 @@ class MuseCatalog {
     return list.map((id) => out.get(id)).filter(Boolean);
   }
 
-  songById(id) {
+  songById(id, withLyrics = false) {
     const row = this._stmt(`SELECT ${SONG_COLUMNS} FROM songs s WHERE s.id = ? LIMIT 1`).get(String(id));
-    return toSong(row);
+    const song = toSong(row);
+    if (withLyrics && song && typeof row.lyrics === 'string' && row.lyrics.length <= 1024 * 1024) song.lyrics = row.lyrics;
+    return song;
   }
 
   /** 按文件名（musicNo）查曲目，本地文件入库时用。 */

@@ -2,6 +2,16 @@
 
 曲库服务：`muse.db` 的安装、读取与 HTTP 查询。
 
+### 下载到约 7% 又退回，或提示分片校验失败
+
+- 下载阶段占进度条的前 70%，所以约 7% 可能仍在校验第一片，并不表示已经装好了 7% 的歌曲。
+- **HTTP 401/403**：检查当前账号/令牌是否有权访问该曲库源，不要重复提交同一令牌。也可以用发布者提供且有权访问的完整离线包。
+- **重复得到相同的错误 MD5**：收到的内容与清单不是同一份，不能跳过校验。确认版本；若在线源仍不一致，设置 → 曲库 → 选择包含 `manifest.json` 和全部分片的同一目录。不是只选已安装的 `muse.db`。安装器会保留已验证的片，失败不会替换原库。
+- **EPERM / EBUSY / EACCES**：看报错中的实际路径。确认该目录可写、没有其他 KTV 实例在同时更新，稍后再试。不需要为了排查而关闭安全软件或删除现有曲库。
+
+安装回归测试：`npm --prefix services/catalog run test:install`，仅使用本机临时生成的非媒体测试数据和回环 HTTP 服务。
+桌面版迁移过曲库后，「检查更新」和「安装更新」读写的是设置中显示的新曲库目录。根目录执行 `npm run test:catalog` 会再验证桌面 IPC、曲库查询及 HTTP 服务；后两项需要本地曲库。
+
 ## 为什么是独立子进程
 
 Electron 内置 Node 20，没有 `node:sqlite`；`better-sqlite3` 这类原生模块需要按
@@ -20,7 +30,7 @@ Electron ABI 重编译，而本机没有 C++ 工具链。所以曲库跑在独�
 
 ```powershell
 npm --prefix services/catalog run install:db -- `
-  --manifest <maidong-ktv-dir>\database_publish\database\manifest.json `
+  --manifest <authorized-catalog-dir>\manifest.json `
   --target resources\catalog
 ```
 

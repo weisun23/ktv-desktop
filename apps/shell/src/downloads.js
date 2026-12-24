@@ -24,6 +24,9 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const { PENDING_SUFFIX, pendingPath, isPending, isMediaAvailable, markPending, markAccepted } = require('./cache-readiness');
 const { repairTsFile, cleanupRepairTemp, clearMarks } = require('./repair');
 const { decryptInPlace, cleanupDecryptTemp, markPlain } = require('./tsdecrypt');
 
@@ -76,6 +79,7 @@ class DownloadManager {
     this._statsCacheAt = 0;
 
     this.tasks = new Map();
+    this.inflight = new Map();
     this.queue = [];
     this.running = false;
   }
@@ -126,7 +130,7 @@ class DownloadManager {
   /** 本地是否已有这个文件（不含半成品）。 */
   isDownloaded(filename) {
     if (!filename) return false;
-    try { return fs.statSync(this._finalPath(filename)).isFile(); } catch { return false; }
+    return isMediaAvailable(this._finalPath(filename));
   }
 
   /** 加入下载队列；已在下载或已缓存则忽略。 */
@@ -164,7 +168,7 @@ class DownloadManager {
     let names;
     try { names = fs.readdirSync(this.mediaRoot); } catch { return out; }
     for (const name of names) {
-      if (name.endsWith(PART_SUFFIX)) continue;
+      if (name.endsWith(PART_SUFFIX) || name.endsWith(PENDING_SUFFIX)) continue;
       // 分离过程的中间产物（抽出的 wav、插件产出的 wav）不是"缓存"，
       // 它们要么正在被用、要么会在分离结束时清掉，不该出现在用户能删的列表里
       if (INTERMEDIATE_RE.test(name)) continue;
@@ -172,7 +176,7 @@ class DownloadManager {
       try {
         const st = fs.statSync(full);
         if (!st.isFile()) continue;
-        out.push({ filename: name, bytes: st.size, mtime: st.mtimeMs, playing: name === this.currentFilename?.() });
+        out.push({ filename: name, bytes: st.size, mtime: st.mtimeMs, pending: isPending(full), playing: name === this.currentFilename?.() });
       } catch { /* 读不到就跳过 */ }
     }
     out.sort((a, b) => b.mtime - a.mtime);   // 最近缓存的排前面
@@ -186,7 +190,8 @@ class DownloadManager {
    */
   removeFile(filename) {
     const safe = path.basename(String(filename || ''));
-    if (!safe || safe.endsWith(PART_SUFFIX)) return { ok: false, error: '文件名不合法' };
+    if (!safe || safe.endsWith(PART_SUFFIX) || safe.endsWith(PENDING_SUFFIX)) return { ok: false, error: '文件名不合法' };
+    if (this.inflight.has(safe)) return { ok: false, error: '此文件尚在处理，请结束后再操作' };
     if (this.currentFilename?.() === safe) {
       return { ok: false, error: '这首歌正在播放，先切歌再删' };
     }
@@ -194,6 +199,7 @@ class DownloadManager {
     if (!fs.existsSync(full)) return { ok: false, error: '文件不存在' };
     try {
       fs.rmSync(full, { force: true });
+      fs.rmSync(pendingPath(full), { force: true });
       // 分离出来的伴奏也一起删，否则留着会占空间而且下次不会再生成
       for (const ext of ['.accomp.ts', '.accomp.mkv', '.accomp.wav', '.accomp.mp3']) {
         const a = path.join(this.mediaRoot, path.basename(safe, path.extname(safe)) + ext);
@@ -229,7 +235,7 @@ class DownloadManager {
     let count = 0;
     try {
       for (const name of fs.readdirSync(this.mediaRoot)) {
-        if (name.endsWith(PART_SUFFIX)) continue;
+        if (name.endsWith(PART_SUFFIX) || name.endsWith(PENDING_SUFFIX)) continue;
         try { const st = fs.statSync(path.join(this.mediaRoot, name)); if (st.isFile()) { bytes += st.size; count++; } } catch { /* 跳过 */ }
       }
     } catch { /* 目录不存在 */ }
@@ -261,62 +267,118 @@ class DownloadManager {
   }
 
   async _download(task) {
+    const key = path.basename(String(task.filename));
+    const final = this._finalPath(task.filename);
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    if (isPending(final)) {
+      task.state = 'failed';
+      task.error = '缓存仍在处理或上次未通过检查；未完成的文件不会播放';
+      this.onProgress(task);
+      return task;
+    }
+    // Wait on an existing operation instead of racing a second writer against
+    // the same destination. This does not retry any failed operation.
+    const operation = Promise.resolve().then(() => this._runDownload(task));
+    this.inflight.set(key, operation);
+    try { return await operation; } finally { this.inflight.delete(key); }
+  }
+
+  async _runDownload(task) {
     task.state = 'downloading';
     task.error = null;
     this.onProgress(task);
 
     const part = this._partPath(task.filename);
+    const final = this._finalPath(task.filename);
+    let pendingOwned = false, published = false, partOwned = false;
     try {
       // 关键：下载用的地址是**现在**取的，不是播放时那个（约 1 小时过期）
       const resolved = await this.resolveUrl(task.song || { filename: task.filename, name: task.name });
       const res = await fetch(resolved.url, { signal: AbortSignal.timeout(10 * 60 * 1000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) { await res.body?.cancel(); throw new Error(`HTTP ${res.status}`); }
       task.total = Number(res.headers.get('content-length') || 0);
+      if (!res.body || !Number.isSafeInteger(task.total) || task.total <= 0) {
+        await res.body?.cancel();
+        throw new Error('服务器未提供可核对的文件大小，未发布该缓存');
+      }
 
-      const out = fs.createWriteStream(part);
-      const reader = res.body.getReader();
+      let handle;
+      try { handle = await fsp.open(part, 'wx'); } catch (error) {
+        await res.body.cancel();
+        throw error;
+      }
+      partOwned = true;
+      const out = handle.createWriteStream();
       const startedAt = Date.now();
       // 限速只对『后台边播边下』有意义——那时怕抢带宽。
       // 而『先缓存再播』是阻塞等待、没有播放要保护，再限速就纯属让用户干等：
       // 实测同一首歌限速 1MB/s 要等 56 秒，不限速约 5 秒。
       const limit = task.noThrottle ? 0 : this.maxBytesPerSecond;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          task.received += value.length;
-          if (!out.write(Buffer.from(value))) {
-            await new Promise((r) => out.once('drain', r));
-          }
+      const progress = new Transform({
+        transform: (chunk, _encoding, callback) => {
+          task.received += chunk.length;
+          if (task.received > task.total) return callback(new Error('收到的缓存超过声明大小'));
           this.onProgress(task);
-          if (limit > 0) await this._throttle(task.received, startedAt, limit);
-        }
-      } finally {
-        await new Promise((r) => out.end(r));
-      }
+          Promise.resolve(limit > 0 ? this._throttle(task.received, startedAt, limit) : null)
+            .then(() => callback(null, chunk), callback);
+        },
+      });
+      // Unlike a manual write()/drain loop, pipeline propagates disk and
+      // transport errors, closes both ends and never marks the partial ready.
+      await pipeline(Readable.fromWeb(res.body), progress, out);
 
-      if (task.total && task.received !== task.total) {
+      if (!task.received || !Number.isSafeInteger(task.total) || task.total <= 0) {
+        throw new Error('缓存为空或服务器未提供可核对的文件大小，未发布该缓存');
+      }
+      if (task.received !== task.total) {
         throw new Error(`大小不符: ${task.received} != ${task.total}`);
       }
 
-      await fsp.rename(part, this._finalPath(task.filename));
+      // Never overwrite an existing file merely because a later cache attempt
+      // failed. Publish under a persistent unavailable marker.
+      if (fs.existsSync(final)) throw new Error('本地已有同名文件，未覆盖');
+      await markPending(final);
+      pendingOwned = true;
+      // Non-overwriting publication: a same-named user file that appears during
+      // the operation is preserved. The marker hides the copy until accepted.
+      try { await fsp.link(part, final); }
+      catch (error) {
+        if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EINVAL'].includes(error.code)) throw error;
+        // Filesystems without hard links still get an exclusive destination.
+        await fsp.copyFile(part, final, fs.constants.COPYFILE_EXCL);
+      }
+      published = true;
+      await fsp.unlink(part);
+      partOwned = false;
       // ⚠️ 顺序很重要：**先解密，再修复**。
       // maidong 分发的 .ts 是迅雷加密文件，不解密的话"修复"只会把密文重新封装一遍，
       // 播放器拿到的还是密文 → 周期性马赛克 + 解复用器反复重同步（卡顿）。
       // 和修复一样，都放在标记 done 之前 —— done 的含义是"已经可以直接顺畅播放"。
       clearMarks(this._finalPath(task.filename));
-      await this._decryptFile(this._finalPath(task.filename));
-      await this._repairFile(this._finalPath(task.filename));
+      const prepared = await this._decryptFile(final);
+      if (!prepared?.ok) throw new Error('缓存未通过检查：' + (prepared?.error || '不可用'));
+      const checked = await this._repairFile(final);
+      if (!checked?.ok) throw new Error('缓存未通过检查：' + (checked?.error || '不可用'));
+      await markAccepted(final);
+      pendingOwned = false;
       task.state = 'done';
       this.onProgress(task);
       this._evictIfNeeded();
       this._invalidateStats();
     } catch (err) {
       task.state = 'failed';
-      task.error = err.message;
+      task.error = String(err.message || '缓存操作失败')
+        .replace(/https?:\/\/[^\s，；]+/gi, '[远程地址省略]')
+        .replace(/(token|cookie|authorization|password|secret|key)[=:][^\s，；]+/gi, '$1=[已省略]');
       this.onProgress(task);
-      try { await fsp.rm(part, { force: true }); } catch { /* 忽略 */ }
+      if (partOwned) { try { await fsp.rm(part, { force: true }); } catch { /* 忽略 */ } }
+      if (pendingOwned && !published && (!fs.existsSync(final) || err.code === 'EEXIST')) {
+        // If nothing was written, or exclusive publication found another
+        // complete file, remove only the marker created by this operation.
+        try { await fsp.rm(pendingPath(final), { force: true }); } catch { /* 保守保留标记 */ }
+      }
     }
+    return task;
   }
 
   /**
@@ -355,15 +417,18 @@ class DownloadManager {
     const filename = song && song.filename;
     if (!filename) return { ok: false, error: '缺少文件名' };
     const finalPath = this._finalPath(filename);
-    if (opts.force) {
-      // 强制重下：旧缓存已被判定是坏的（早期版本把加密 TS 直接重封装了）。
-      // 先删干净再下，避免半成品和旧文件混在一起。
-      try { await fsp.rm(finalPath, { force: true }); } catch { /* 忽略 */ }
-      try { await fsp.rm(finalPath + PART_SUFFIX, { force: true }); } catch { /* 忽略 */ }
-      this.tasks.delete(filename);
-    } else if (this.isDownloaded(filename)) {
-      await this._decryptFile(finalPath);   // 历史缓存可能是密文，补一次
-      await this._repairFile(finalPath);    // 历史缓存可能还没修过，补一次
+    if (opts.force) return { ok: false, error: '不会自动删除或覆盖已有文件，请检查本地文件' };
+    const active = this.inflight.get(path.basename(String(filename)));
+    if (active) {
+      const task = await active;
+      return task?.state === 'done' && this.isDownloaded(filename)
+        ? { ok: true, path: finalPath, cached: true }
+        : { ok: false, error: task?.error || '缓存未通过检查' };
+    }
+    if (isPending(finalPath)) {
+      return { ok: false, error: '缓存仍在处理或上次验证失败，不会使用未完成文件' };
+    }
+    if (this.isDownloaded(filename)) {
       return { ok: true, path: finalPath, cached: true };
     }
     const task = {
@@ -398,7 +463,7 @@ class DownloadManager {
     let entries;
     try {
       entries = fs.readdirSync(this.mediaRoot)
-        .filter((n) => !n.endsWith(PART_SUFFIX))
+        .filter((n) => !n.endsWith(PART_SUFFIX) && !n.endsWith(PENDING_SUFFIX) && !this.inflight.has(n) && !isPending(path.join(this.mediaRoot, n)))
         .map((n) => {
           const full = path.join(this.mediaRoot, n);
           try { const s = fs.statSync(full); return { n, full, size: s.size, atime: s.mtimeMs }; } catch { return null; }

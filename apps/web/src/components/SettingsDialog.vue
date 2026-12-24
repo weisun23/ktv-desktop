@@ -257,6 +257,7 @@
                 <span class="csize">{{ fmtSize(f.bytes) }}</span>
                 <span class="ctime">{{ fmtDate(f.mtime) }}</span>
                 <span v-if="f.playing" class="cplay">播放中</span>
+                <span v-else-if="f.pending" class="cplay" title="未通过检查，不能播放；不会自动覆盖">未验收</span>
                 <button :disabled="f.playing" @click="removeCacheFile(f)">删除</button>
               </div>
             </div>
@@ -270,6 +271,12 @@
                   @click="setBothLyricsOff">都关</button>
               </div>
             </div>
+            <div class="row">
+              <label>同步歌词</label>
+              <button @click="bindLyrics" :disabled="lyricBindBusy">{{ lyricBindBusy ? '正在选择…' : '为当前歌曲绑定 LRC / YRC / TTML / VTT / ELRC' }}</button>
+            </div>
+            <p class="hint">{{ lyricBindMessage || '按当前录音查找：手动绑定 → 媒体同目录同名 YRC / LRC → 媒体内嵌同步歌词（需 ffprobe）→ 本地曲库内置歌词 → 可核对的本地缓存。不按歌名抓其他版本。' }}</p>
+            <LyricSourcesPanel :song-id="String(props.status?.song?.id || '')" :open="open && activeSection==='cache'" @changed="emit('lyrics-bound')" />
             <div class="row">
               <label>画面歌词位置</label>
               <div class="seg">
@@ -316,12 +323,12 @@
               <label>起播方式</label>
               <div class="seg">
                 <button :class="{ on: !s.cacheBeforePlay }" @click="set('cacheBeforePlay', false)">立刻播（起播快）</button>
-                <button :class="{ on: s.cacheBeforePlay }" @click="set('cacheBeforePlay', true)">先缓存再播（首次就顺）</button>
+                <button :class="{ on: s.cacheBeforePlay }" @click="set('cacheBeforePlay', true)">缓存优先</button>
               </div>
             </div>
             <p class="hint">
-              <b>立刻播</b>：马上出声，但首次播放仍是未修复的在线流，会卡、可能有马赛克。
-              <b>先缓存再播</b>：点歌后先下载并修复完再开始，起播要等几秒到十几秒，但第一次唱就是顺的。
+              <b>立刻播</b>：只适用于有权直接播放且无需预处理的来源。麦动曲库未缓存的 TS 仍需完整缓存，已有完整本地文件可直接播放。
+              <b>缓存优先</b>：在线 MV 会优先用健康缓存；缓存失败或等待过久时尝试原平台的直接播放，不再次下载坏缓存。麦动需预处理的 TS 仍须完成检查。
             </p>
 
             <div class="row">
@@ -407,13 +414,13 @@
             </p>
 
             <p class="hint">
-              曲库是从 KTV 服务端下载的曲目快照（当前 670k 首）。更新会下载约 440MB 分片，
-              校验后原子替换，中途失败不会损坏现有曲库。<b>更新完成后需重启应用</b>。
+              在线更新会下载分片；选择本地目录时只读取其中的清单和分片。校验通过后才替换原库。
+              <b>更新完成后需重启应用</b>。
             </p>
             <div class="row" v-if="update.hasUpdate">
               <label></label>
               <button class="primary" @click="runUpdate" :disabled="updating">
-                {{ updating ? progressText : '下载并安装更新' }}
+                {{ updating ? progressText : update.sourceIsOnline ? '下载并安装更新' : '从本地安装更新' }}
               </button>
             </div>
             <div class="row" v-if="progressText && updating">
@@ -505,15 +512,32 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import Icon from './Icon.vue'
+import LyricSourcesPanel from './LyricSourcesPanel.vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
+  initialSection: { type: String, default: '' },
   // 播放状态（App.vue 每 250ms 推一次）。只用来做下面那块「播放诊断」。
   status: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['close', 'changed', 'openAuth', 'openLan'])
+const emit = defineEmits(['close', 'changed', 'openAuth', 'openLan', 'lyrics-bound'])
 
 const bridge = window.ktv || {}
+const lyricBindMessage = ref('')
+const lyricBindBusy = ref(false)
+async function bindLyrics() {
+  if (lyricBindBusy.value) return
+  if (!props.status?.song) { lyricBindMessage.value = '请先播放需要绑定歌词的歌曲。'; return }
+  lyricBindBusy.value = true
+  lyricBindMessage.value = '正在打开本地歌词选择窗口…'
+  try {
+    const r = await bridge.lyrics.bind()
+    if (r.canceled) { lyricBindMessage.value = '已取消，原歌词不变。'; return }
+    lyricBindMessage.value = r.ok ? (r.warning || '已绑定，当前曲目立即生效。') : (r.error || '歌词绑定失败。')
+    if (r.ok) { emit('lyrics-bound'); emit('changed') }
+  } catch (e) { lyricBindMessage.value = '歌词绑定失败：' + e.message }
+  finally { lyricBindBusy.value = false }
+}
 /** 默认值：设置还没加载出来时用它，避免界面上出现 NaN */
 /** 主题清单：只用来渲染上面那排色块，真正的配色在 styles.css 里 */
 const THEMES = [
@@ -532,7 +556,7 @@ const SETTINGS_SECTIONS = [
   { id: 'diagnostics', label: '播放诊断', icon: 'activity', keywords: '诊断 卡顿 马赛克 丢帧 分辨率' },
   { id: 'source', label: '数据源', icon: 'database', keywords: '麦动 在线 源 数据源' },
   { id: 'data', label: '数据位置', icon: 'folder', keywords: '目录 路径 数据 磁盘' },
-  { id: 'cache', label: '缓存', icon: 'hard-drive', keywords: '缓存 清理 文件 空间' },
+  { id: 'cache', label: '缓存与歌词', icon: 'hard-drive', keywords: '缓存 清理 文件 空间 歌词 导入 LRC YRC 同步' },
   { id: 'lan', label: '手机点歌', icon: 'smartphone', keywords: '手机 局域网 二维码 端口' },
   { id: 'catalog', label: '曲库更新', icon: 'music', keywords: '曲库 更新 下载 安装' },
   { id: 'separation', label: '音频分离', icon: 'sparkles', keywords: '分离 ai demucs 显卡 cpu 插件' },
@@ -780,6 +804,7 @@ async function runSeparation() {
 }
 
 async function saveCatalogSource() {
+  update.value = { localVersion: null, remoteVersion: '', hasUpdate: false }
   await set('catalogSource', catalogSource.value.trim())
   await set('catalogToken', catalogToken.value.trim())
 }
@@ -802,7 +827,11 @@ async function checkUpdate() {
 }
 
 async function runUpdate() {
-  if (!window.confirm("下载并安装曲库更新？约 440MB，期间会占用带宽。")) return
+  const size = update.value.compressedSize ? '（分片合计 ' + fmtSize(update.value.compressedSize) + '）' : ''
+  const text = update.value.sourceIsOnline
+    ? '下载并安装曲库更新' + size + '？已校验的分片不会重复下载。'
+    : '从所选本地来源安装曲库更新' + size + '？'
+  if (!window.confirm(text)) return
   updating.value = true
   progressPercent.value = 0
   progressText.value = "准备中…"
@@ -823,6 +852,7 @@ function close() { emit('close') }
 let offCatalog = null
 watch(() => props.open, (v) => {
   if (v) {
+    if(props.initialSection)activeSection.value=props.initialSection
     refresh()
     offCatalog = bridge.catalogUpdate ? bridge.onCatalogProgress(onCatalogProgress) : null
   } else {

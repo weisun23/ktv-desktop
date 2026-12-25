@@ -1,6 +1,6 @@
 {
   "name": "ktv-desktop",
-  "version": "0.5.21",
+  "version": "0.5.22",
   "private": true,
   "description": "Windows 桌面版 KTV 点歌系统（Electron + Vue 3 + libVLC + muse.db 曲库 + 在线取流）",
   "scripts": {

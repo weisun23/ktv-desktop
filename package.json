@@ -14,7 +14,7 @@
     "test:player": "node apps/player/test/player-smoke.js && node apps/player/test/player-class-test.js",
     "test:catalog": "npm --prefix services/catalog test && npm --prefix services/catalog run test:server && node --test apps/shell/test/catalog-update-ipc-test.js",
     "test:cache-recovery": "node --test apps/shell/test/normal-online-fallback-test.js apps/shell/test/authorized-mv-recovery-test.js apps/shell/test/cache-recovery-test.js apps/shell/test/video-integrity-test.js apps/shell/test/playback-ownership-test.js apps/shell/test/cache-readiness-test.js apps/shell/test/chart-lyrics-local-test.js apps/shell/test/local-audio-binding-test.js",
-    "test:lyrics-sources": "node --test apps/shell/test/lyric-sources-authorized-test.js apps/shell/test/lyric-click-search-test.js apps/shell/test/independent-lyrics-provider-test.js services/catalog/test/lyrics-search-test.js apps/shell/test/local-extended-lyrics-test.js",
+    "test:lyrics-sources": "node --test apps/shell/test/lyric-sources-authorized-test.js apps/shell/test/lyric-click-search-test.js apps/shell/test/independent-lyrics-provider-test.js services/catalog/test/lyrics-search-test.js apps/shell/test/local-extended-lyrics-test.js && npm --prefix apps/shell run test:online-lyrics",
     "test:account-local": "node --test apps/shell/test/auth-identity-expiry-test.js apps/shell/test/local-audio-binding-test.js",
     "test:chart-lyrics": "node --test apps/shell/test/chart-lyrics-local-test.js",
     "test:offline-audit": "node --test apps/shell/test/playback-ownership-test.js apps/shell/test/catalog-lifecycle-test.js apps/shell/test/state-integrity-test.js apps/shell/test/native-switch-test.js",

@@ -46,13 +46,16 @@ test('registered folders and authorized server; exact identity only; secret neve
  sources.configure({preferred:sub.id,automatic:true});
  assert.ok(!JSON.stringify(sources.list()).includes(key));
  const result=await sources.search(target);assert.equal(result.candidates.length,2);
+ assert.ok(result.candidates.every(c=>c.automatic===false));
  assert.deepEqual(requests,['/rest/search3']); // metadata request only
  const choice=await sources.select(target,result.candidates[0].token);
  assert.equal(choice.lines[0].text,'fixture server');
  assert.deepEqual(requests,['/rest/search3','/rest/getLyricsBySongId']);
+ assert.equal(await sources.best(target),null);
+ sources.remove(folder.id);
  assert.equal((await sources.best(target)).source,'My library');
  sources.setOffset(target.id,-300);assert.equal(new LyricsSources(path.join(d,'sources.json'),{safeStorage:safe}).offset(target.id),-300);
- await new Promise(resolve=>server.close(resolve));t.after(()=>{});const fallback=await sources.best(target);assert.equal(fallback.source,'Authorized QQ file library');
+ await new Promise(resolve=>server.close(resolve));t.after(()=>{});const fallback=await sources.best(target);assert.equal(fallback,null);
 });
 
 

@@ -5,6 +5,9 @@ const fs=require('node:fs'), fsp=require('node:fs/promises'), path=require('node
 const {randomUUID}=require('node:crypto');
 const {parseLocal,decode,lrcStamp,EXTENSIONS}=require('./local-lyrics');
 const {ttmlMeta}=require('./timed-text-formats');
+const {parseQrcRows,parseKrcRows,mergeLrcTranslation}=require('./online-lyric-formats');
+const {scoreCandidate}=require('./lyric-match-score');
+const {normalizeArtists}=require('./online-lyrics/common');
 const MAX=1024*1024, MAX_TIME=24*60*60*1000, MAX_ROWS=2000;
 const MAX_SOURCES=8, MAX_FILES=800, MAX_RESULTS=30, TTL=5*60*1000;
 const BUILTIN={id:'ktv-catalog',type:'catalog',name:'麦动本机曲库歌词',enabled:true,builtin:true};
@@ -33,6 +36,22 @@ function matchRecording(song,record) {
  const mv=String(song.mediaKind||'')==='mv'||!!song.mvId||(/(\.mp4|\.mkv|\.ts)$/i.test(song.filename||''));
  const automatic=durationOk&&(!mv||sameMv);
  return {exact:true,automatic,reason:mv&&!sameMv?'MV 可能与纯音频时间轴不同，请确认后使用':!durationOk?'时长未核对或差异超过3秒，请确认后使用':'曲名、歌手、版本及播放时长相符'};
+}
+function samePlatformId(song,record){
+ if(!song?.platform||!song?.platformId)return false;
+ const platform=String(song.platform),id=String(song.platformId);
+ if(record?.platform&&String(record.platform)===platform&&record.platformId&&String(record.platformId)===id)return true;
+ const ids=record?.platformIds?.[platform];
+ return Array.isArray(ids)&&ids.some(value=>String(value)===id);
+}
+function matchOnlineRecording(song,record){
+ if(!samePlatformId(song,record))return matchRecording(song,record);
+ const td=targetDuration(song),rd=Number(record?.durationMs)||0;
+ const durationOk=td>0&&rd>0&&Math.abs(td-rd)<=3000;
+ const mv=String(song?.mediaKind||'')==='mv'||!!song?.mvId||(/(\.mp4|\.mkv|\.ts)$/i.test(song?.filename||''));
+ const sameMv=!!song?.mvId&&String(record?.platform||'')===String(song?.platform||'')&&String(record?.mvId||'')===String(song.mvId);
+ const automatic=durationOk&&(!mv||sameMv);
+ return {exact:true,automatic,reason:mv&&!sameMv?'MV 可能与纯音频时间轴不同，请确认后使用':!durationOk?'时长未核对或差异超过3秒，请确认后使用':'同一平台曲目 ID，曲名、版本及播放时长相符'};
 }
 function text(s){return String(s??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,3000);}
 function ms(n){return Number.isFinite(Number(n))&&Math.abs(Number(n))<=MAX_TIME?Math.round(Number(n)):null;}
@@ -139,8 +158,8 @@ async function jsonRequest(fetcher,url,msLimit=4000,headers={}){
  }catch{throw Error('歌词服务响应无效或过大')}
 }
 class LyricsSources {
- constructor(file,{safeStorage,fetcher=global.fetch,catalog=null}={}){
-  this.file=file;this.safeStorage=safeStorage;this.fetcher=fetcher;this.catalog=catalog;this.tokens=new Map();this.generation=0;
+ constructor(file,{safeStorage,fetcher=global.fetch,catalog=null,onlineLyrics=null}={}){
+  this.file=file;this.safeStorage=safeStorage;this.fetcher=fetcher;this.catalog=catalog;this.onlineLyrics=onlineLyrics||require('./online-lyrics');this.tokens=new Map();this.generation=0;
  }
  _config(strict=false){
   if(!fs.existsSync(this.file))return {providers:[],preferred:null,automatic:false,offsets:{},online:{}};
@@ -199,6 +218,23 @@ class LyricsSources {
   return r;
  }
  async _search(source,song,query,filterQuery){
+  if(source.type==='online'){
+   const providerId=source.providerId;
+   const found=await this.onlineLyrics.searchLyrics(providerId,{query,customQuery:filterQuery,title:song.title||song.name,artist:song.artist||song.singer,artists:normalizeArtists(song.artist||song.singer),album:song.album,durationMs:targetDuration(song),platform:song.platform,platformId:song.platformId,limit:20,fetch:this.fetcher});
+   return (Array.isArray(found)?found:[]).slice(0,MAX_RESULTS).map(c=>({
+    key:String(c.lookupId||''),title:c.title,artist:(c.artists||[]).join('/'),artists:c.artists,album:c.album||'',durationMs:Number(c.durationMs)||0,platform:c.platform,platformId:c.platformId,platformIds:c.platformIds,mvId:c.mvId||null,online:true,
+    load:async()=>{
+     let raw=await this.onlineLyrics.fetchLyrics(providerId,c,{fetch:this.fetcher});
+     let parsed=raw?this._parseOnline(raw,source.name):null;
+     if(!parsed&&raw?.format==='qrc'){
+      const fallback=await this.onlineLyrics.fetchLyrics(providerId,c,{variant:'fallback',fetch:this.fetcher});
+      parsed=fallback?this._parseOnline(fallback,source.name):null;
+     }
+     if(!parsed)throw Error('该候选没有有效同步歌词');
+     return parsed;
+    }
+   }));
+  }
   if(source.type==='catalog'){
    const catalog=this.catalog?.();if(!catalog?.ready)throw Error('麦动本机曲库尚未就绪');
    const wanted=title(song.title||song.name).split(/[\[(]/)[0].trim();
@@ -282,11 +318,19 @@ class LyricsSources {
   }
   throw Error('未识别的授权歌词来源');
  }
+ _parseOnline(raw,sourceName){
+  if(!raw||typeof raw.text!=='string')return null;
+  if(raw.format==='qrc'){const rows=parseQrcRows(raw.text,{translation:raw.translation});return rows.length?fromRows(rows,sourceName):null;}
+  if(raw.format==='krc'){const rows=parseKrcRows(raw.text);return rows.length?fromRows(rows,sourceName):null;}
+  const result=parseLocal(raw.text,sourceName);
+  if(result&&raw.translation)mergeLrcTranslation(result.lines,raw.translation);
+  return result;
+ }
  _targetKey(song){return JSON.stringify([String(song.id),title(song.title||song.name),artists(song.artist||song.singer),String(song.platform||''),String(song.platformId||''),String(song.mvId||''),String(song.mediaKind||'')]);}
  async search(song,{query,manual=true,sourceId=null}={}){
   if(!song?.id||!(song.name||song.title))return {ok:false,error:'请先播放要搜索的曲目',candidates:[],statuses:[]};
   const generation=this.generation,target=this._targetKey(song);
-  const original=[song.title||song.name,song.artist||song.singer].filter(Boolean).join(' ');
+  const original=[song.title||song.name,song.artist||song.singer].filter(Boolean).join(' - ');
   const wanted=text(query)||original;
   const filterQuery=clean(wanted)===clean(original)?'':wanted;
   const ps=this._order().filter(s=>!sourceId||s.id===sourceId);
@@ -294,16 +338,19 @@ class LyricsSources {
   if(generation!==this.generation)return {ok:false,error:'来源配置已更新，请重新搜索',candidates:[],statuses:[]};
   for(const [k,v] of this.tokens)if(Date.now()>v.expiry)this.tokens.delete(k);
   const candidates=[],statuses=[];
+  const scoreTarget={title:song.title||song.name,artist:song.artist||song.singer,album:song.album,durationMs:targetDuration(song)};
   for(const g of groups){
-   const matches=g.entries.filter(e=>matchRecording(song,e).exact).slice(0,MAX_RESULTS);
-   statuses.push({sourceId:g.s.id,source:g.s.name,ok:!g.error,count:matches.length,message:g.error||(!matches.length?'未找到同曲名、全部歌手和版本的同步候选':'已找到候选')});
-   for(const e of matches){
-    const m=matchRecording(song,e),token=randomUUID();
-    const automatic=!e.forceManual&&m.automatic&&matches.filter(k=>matchRecording(song,k).automatic).length===1;
+   const matched=g.entries.map(e=>({e,m:e.online?matchOnlineRecording(song,e):matchRecording(song,e)})).filter(x=>x.m.exact);
+   const matches=matched.sort((a,b)=>scoreCandidate(scoreTarget,b.e).score-scoreCandidate(scoreTarget,a.e).score).slice(0,MAX_RESULTS);
+   statuses.push({sourceId:g.s.id,source:g.s.name,ok:!g.error,count:matched.length,message:g.error||(!matched.length?'未找到同曲名、全部歌手和版本的同步候选':'已找到候选')});
+   for(const {e,m} of matches){
+    const token=randomUUID();
     this.tokens.set(token,{expiry:Date.now()+TTL,generation,target,source:g.s,entry:e});
-    candidates.push({token,sourceId:g.s.id,source:g.s.name,title:text(e.title),artist:text(e.artist||e.artists?.join('/')),album:text(e.album),durationMs:Number(e.durationMs||0),automatic,detail:e.detail||m.reason});
+    candidates.push({token,sourceId:g.s.id,source:g.s.name,title:text(e.title),artist:text(e.artist||e.artists?.join('/')),album:text(e.album),durationMs:Number(e.durationMs||0),automatic:false,_auto:!e.forceManual&&m.automatic,detail:e.detail||m.reason});
    }
   }
+  const failed=groups.some(g=>g.error),autoCount=candidates.filter(c=>c._auto).length,allowAuto=!failed&&autoCount===1;
+  for(const c of candidates){c.automatic=allowAuto&&c._auto;delete c._auto;}
   while(this.tokens.size>300)this.tokens.delete(this.tokens.keys().next().value);
   return {ok:true,candidates,statuses};
  }
@@ -327,9 +374,9 @@ class LyricsSources {
  async best(song){
   if(!this._config().automatic)return null;
   const results=await this.search(song,{manual:false});
-  const matches=results.candidates.filter(x=>x.automatic).slice(0,MAX_SOURCES);
-  const selected=await Promise.all(matches.map(async c=>{try{return await this.select(song,c.token)}catch{return null}}));
-  return selected.find(r=>r?.words?.length)||selected.find(Boolean)||null;
+  const confident=results.candidates.filter(x=>x.automatic);
+  if(confident.length!==1)return null;
+  try{return await this.select(song,confident[0].token)}catch{return null}
  }
 }
-module.exports={LyricsSources,matchRecording,fromSubsonic,fromJellyfin,adjustResult,sanitizedResult};
+module.exports={LyricsSources,matchRecording,matchOnlineRecording,samePlatformId,fromSubsonic,fromJellyfin,adjustResult,sanitizedResult};

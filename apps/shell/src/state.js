@@ -32,6 +32,11 @@ function onlineKey(it) {
 const MAX_HISTORY = 300;
 const SAVE_DEBOUNCE_MS = 400;
 
+/** 默认曲库清单：GitHub 公共镜像，不需要访问令牌。 */
+const CATALOG_MANIFEST_URL = 'https://raw.githubusercontent.com/xiaodong97/maidong-ktv/master/database_publish/database/manifest.json';
+/** 0.5.22 及以前的官方 Gitee 默认地址；上游分片已缺失，迁移时改用镜像并清掉旧令牌。 */
+const LEGACY_CATALOG_MANIFEST_URL = 'https://gitee.com/yangyachao-X/maidong-ktv/raw/master/database_publish/database/manifest.json';
+
 /** 队列条目状态 */
 const QueueStatus = Object.freeze({
   Waiting: 'waiting',
@@ -220,8 +225,8 @@ function emptyState() {
       pitchSemitones: 0,
 
       // 曲库来源：http(s) URL 或本地目录（目录里要有 manifest.json + 分片）
-      // Gitee 对大文件 raw 下载要求登录，所以要么配 token，要么用本地目录
-      catalogSource: 'https://gitee.com/yangyachao-X/maidong-ktv/raw/master/database_publish/database/manifest.json',
+      // 默认使用无需令牌的 GitHub 公共镜像；Gitee 大文件 raw 或其它私有源才需要填 token。
+      catalogSource: CATALOG_MANIFEST_URL,
       catalogToken: '',
     },
   };
@@ -293,6 +298,12 @@ class UserState {
     // 分发的片源用 d3d11va 硬解会出马赛克（docs/16 里查过），在线流遇到坏包时
     // 硬解也不做错误掩盖。只有 auto 会被改；用户显式选了"硬解"就尊重他的选择。
     if (ver < 3 && settings.videoDecoder === 'auto') settings.videoDecoder = 'software';
+    // 0.5.22 及以前保存的官方 Gitee 默认源已经缺少分片；迁移到 GitHub 镜像，
+    // 并清掉可能保存的 Gitee 令牌，避免把旧令牌发给新的曲库源。
+    if (String(settings.catalogSource || '').trim() === LEGACY_CATALOG_MANIFEST_URL) {
+      settings.catalogSource = CATALOG_MANIFEST_URL;
+      settings.catalogToken = '';
+    }
     return {
       version: SCHEMA_VERSION,
       queue: Array.isArray(raw.queue) ? raw.queue.filter(q => isRecord(q) && isId(q.songId)) : [],
@@ -716,4 +727,7 @@ class UserState {
   }
 }
 
-module.exports = { UserState, QueueStatus, emptyState, SCHEMA_VERSION, SEARCH_HISTORY_MAX, ONLINE_SAVE_MAX, onlineKey };
+module.exports = {
+  UserState, QueueStatus, emptyState, SCHEMA_VERSION, SEARCH_HISTORY_MAX, ONLINE_SAVE_MAX, onlineKey,
+  CATALOG_MANIFEST_URL, LEGACY_CATALOG_MANIFEST_URL,
+};

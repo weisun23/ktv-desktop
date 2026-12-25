@@ -77,7 +77,7 @@ try:
   else:raise RuntimeError('No local test window')
   page=b.contexts[0].pages[0];page.wait_for_function("window.ktv?.lyrics?.bind && document.querySelector('button[title=设置]')")
   version=page.evaluate("async()=> (await window.ktv.app.paths()).version")
-  assert version=='0.5.22',version
+  assert version=='0.5.23',version
   assert page.evaluate("async file=>await window.ktv.player.loadLocal({filePath:file,id:'native-fixture',name:'Fixture'})",str(video))
   page.locator('.controls .now[title="Fixture"]').wait_for(state='attached')
   expected=page.evaluate("async()=>window.ktv.lyrics.get('native-fixture')")

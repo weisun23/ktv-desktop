@@ -51,7 +51,7 @@ const { PlaybackSupervisor } = require('./supervisor');
 const { LanServer } = require('./lanserver');
 const { PlatformAuthService } = require('./platform-auth');
 const { CoverService, fetchNeteaseCover } = require('./covers');
-const { UserState } = require('./state');
+const { UserState, CATALOG_MANIFEST_URL } = require('./state');
 const { parseLrc } = require('./lyrics');
 const { LocalLyrics } = require('./local-lyrics');
 const { LyricsSources } = require('./lyrics-sources');
@@ -79,9 +79,8 @@ let MEDIA_ROOT = DEFAULT_MEDIA_ROOT;
 const DEMO_MEDIA_DIR = path.join(REPO_ROOT, 'testmedia');
 const STATE_FILE = path.join(paths.stateDir(), 'user-state.json');
 
-/** 曲库分片清单地址（maidong 公开仓库，不需要凭证） */
-const CATALOG_MANIFEST_URL =
-  'https://gitee.com/yangyachao-X/maidong-ktv/raw/master/database_publish/database/manifest.json';
+/** 曲库手动下载页：默认 GitHub 公共镜像，不需要访问令牌。 */
+const CATALOG_MANUAL_DOWNLOAD_URL = 'https://github.com/xiaodong97/maidong-ktv/tree/master/database_publish/database';
 /** 曲库安装目录 */
 const CATALOG_DIR = paths.catalogDir();
 
@@ -1914,6 +1913,14 @@ function registerIpc() {
   });
 
   // ── 曲库在线更新 ──
+  /** 打开发布者配置的曲库手动下载页（GitHub 镜像目录）。 */
+  ipcMain.handle('catalog:openMirror', async () => {
+    try {
+      await shell.openExternal(CATALOG_MANUAL_DOWNLOAD_URL);
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+
   /** 查本地版本与远端版本（只读清单，不下载分片）。 */
   ipcMain.handle('catalog:checkUpdate', async () => {
     try {

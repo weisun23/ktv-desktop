@@ -404,13 +404,23 @@
               <input class="path" v-model="catalogSource" placeholder="http(s) 清单地址，或本地目录" @change="saveCatalogSource" />
               <button @click="pickCatalogDir">选目录</button>
             </div>
+            <div class="row">
+              <label>手动下载</label>
+              <button @click="openCatalogMirror">打开 GitHub 镜像目录</button>
+            </div>
+            <p class="hint">
+              默认使用 <b>GitHub 公共镜像</b>，不需要访问令牌。也可以点“打开 GitHub 镜像目录”，
+              手动下载 <code>manifest.json</code> 和 <code>muse.db.gz.000</code>–<code>009</code>，
+              全部放进同一个本地目录后点“选目录”；程序只读取该目录的清单和分片，不联网、不需要令牌。
+            </p>
             <div class="row" v-if="/^https?:/i.test(catalogSource)">
               <label>访问令牌</label>
-              <input class="path" v-model="catalogToken" placeholder="Gitee 等平台的大文件下载需要登录令牌（可选）" @change="saveCatalogSource" />
+              <input class="path" v-model="catalogToken" placeholder="仅 Gitee 等需要登录的来源填写；GitHub 镜像留空" @change="saveCatalogSource" />
             </div>
             <p class="hint">
               <b>Gitee 对大文件 raw 下载要求登录</b>（会返回 403 <code>large file require login</code>），
-              所以要么填访问令牌，要么直接指向本地的 <code>database_publish/database</code> 目录。
+              如改用 Gitee 源需要填访问令牌；令牌只会发给当前填写的曲库源，不要给不可信地址。
+              也可以直接使用上面的本地目录方式。
             </p>
 
             <p class="hint">
@@ -807,6 +817,14 @@ async function saveCatalogSource() {
   update.value = { localVersion: null, remoteVersion: '', hasUpdate: false }
   await set('catalogSource', catalogSource.value.trim())
   await set('catalogToken', catalogToken.value.trim())
+}
+
+async function openCatalogMirror() {
+  try {
+    if (!bridge.catalogUpdate?.openMirror) { window.alert('当前环境无法打开浏览器'); return }
+    const r = await bridge.catalogUpdate.openMirror()
+    if (r && r.ok === false) window.alert(r.error || '无法打开浏览器')
+  } catch (e) { window.alert(e.message || String(e)) }
 }
 
 async function pickCatalogDir() {

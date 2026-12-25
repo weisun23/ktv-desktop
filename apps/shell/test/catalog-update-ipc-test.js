@@ -24,10 +24,13 @@ test('check/install both follow the migrated catalog path and never write to the
   await fs.promises.writeFile(path.join(current, 'db_version.txt'), 'v1');
   const cfg = { catalogSource: source, catalogDir: current };
   const handlers = new Map();
+  let openedUrl = '';
   const content = fs.readFileSync(path.resolve(__dirname, '../src/main.js'),'utf8').replace(/\r\n/g, '\n');
   const fn = content.match(/function registerIpc\(\) \{[\s\S]*?\n\}/)[0];
   vm.runInNewContext(fn + '\nregisterIpc()', {
     fs, path, loadManifest, catalogInstaller, AbortSignal, CATALOG_DIR: old, CATALOG_MANIFEST_URL: '',
+    CATALOG_MANUAL_DOWNLOAD_URL: 'https://example.test/catalog-mirror',
+    shell: { openExternal: async (url) => { openedUrl = url; } },
     paths: { catalogDir: () => old }, state: { getSettings: () => cfg }, notify() {}, win: null, catalogUpdating: false,
     ipcMain: { handle(k, cb) { handlers.set(k, cb); }, on() {} },
   });
@@ -39,4 +42,6 @@ test('check/install both follow the migrated catalog path and never write to the
   assert.deepEqual(await fs.promises.readFile(path.join(current,'muse.db')), bytes);
   assert.equal(await fs.promises.readFile(path.join(old,'db_version.txt'),'utf8'), 'stale');
   assert.equal(fs.existsSync(path.join(old,'muse.db')), false);
+  assert.equal((await handlers.get('catalog:openMirror')()).ok, true);
+  assert.equal(openedUrl, 'https://example.test/catalog-mirror');
 });

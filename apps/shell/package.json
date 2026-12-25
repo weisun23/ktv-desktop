@@ -17,6 +17,7 @@
   "dependencies": {
     "@ktv/ktv-api": "file:../../packages/ktv-api",
     "@ktv/player": "file:../player",
+    "qrc-decoder": "1.0.2",
     "qrcode-generator": "^2.0.4",
     "sax": "1.6.1"
   },

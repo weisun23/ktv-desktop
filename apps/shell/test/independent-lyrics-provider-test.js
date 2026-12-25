@@ -2,22 +2,26 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path'),http=require('node:http');
 const {LyricsSources,fromJellyfin}=require('../src/lyrics-sources');
 const target={id:'online:netease:42',name:'纸船 (Live)(HD)',singer:'甲/乙',duration:45,mediaKind:'audio'};
-async function setup(t,opts={}){const root=await fs.mkdtemp(path.join(os.tmpdir(),'ktv-independent-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const p=path.join(root,'sources.json');return {root,p,source:new LyricsSources(p,opts)}}
+const OFFLINE={online:{qq:false,netease:false,kugou:false,amll:false}};
+async function setup(t,opts={}){const root=await fs.mkdtemp(path.join(os.tmpdir(),'ktv-independent-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const p=path.join(root,'sources.json');const source=new LyricsSources(p,opts);source.configure(OFFLINE);return {root,p,source}}
 test('old Folia configuration stays on disk but cannot be listed or called',async t=>{
- let calls=0;
- const f=await setup(t,{fetcher:async()=>{calls++;throw Error('external call not expected')}});
- await fs.writeFile(f.p,JSON.stringify({version:1,preferred:'folia',automatic:true,providers:[{id:'folia',name:'Folia 本机',type:'folia',enabled:true}],offsets:{}}));
- const before=await fs.readFile(f.p,'utf8');
- assert.equal(f.source.list().providers.length,0);
- assert.equal((await f.source.findForClick(target)).candidates.length,0);
- assert.equal(calls,0);
- assert.equal(await fs.readFile(f.p,'utf8'),before);
+  let calls=0;
+  const f=await setup(t,{fetcher:async()=>{calls++;throw Error('external call not expected')}});
+  await fs.writeFile(f.p,JSON.stringify({version:1,preferred:'folia',automatic:true,providers:[{id:'folia',name:'Folia 本机',type:'folia',enabled:true}],offsets:{},...OFFLINE}));
+  const before=await fs.readFile(f.p,'utf8');
+  const listed=f.source.list().providers;
+  assert.deepEqual(listed.map(p=>p.id),['online-qq','online-netease','online-kugou','online-amll']);
+  assert.ok(listed.every(p=>p.enabled===false));
+  assert.ok(!listed.some(p=>p.id==='folia'));
+  assert.equal((await f.source.findForClick(target)).candidates.length,0);
+  assert.equal(calls,0);
+  assert.equal(await fs.readFile(f.p,'utf8'),before);
 });
 test('built-in owned local catalog visible/searchable immediately without provider configured; no lyrics read until exact selection',async t=>{
  let fetched=0,queried='';
  const catalog={ready:true,searchLyrics:async ({keyword})=>{queried=keyword;return {songs:[{id:'correct',name:'纸船 (Live)',singer:'乙/甲',hasLyrics:true},{id:'wrong',name:'纸船 (Live)',singer:'甲',hasLyrics:true}]}},songById:async(id,withLyrics)=>{assert.equal(id,'correct');assert.equal(withLyrics,true);fetched++;return {name:'纸船 (Live)',singer:'乙/甲',lyrics:'[00:01.00]Synthetic lyric'}}};
- const f=await setup(t,{catalog:()=>catalog});
- const list=f.source.list();assert.equal(list.providers.length,1);assert.equal(list.providers[0].builtin,true);assert.equal(list.providers[0].type,'catalog');
+  const f=await setup(t,{catalog:()=>catalog});
+  const list=f.source.list();assert.equal(list.providers.length,5);assert.equal(list.providers[0].builtin,true);assert.equal(list.providers[0].type,'catalog');
  const r=await f.source.findForClick(target);
  assert.equal(queried,'纸船');assert.equal(r.candidates.length,1);assert.equal(r.result,null);assert.equal(fetched,0);
  const read=await f.source.select(target,r.candidates[0].token);assert.equal(read.lines[0].text,'Synthetic lyric');assert.equal(fetched,1);

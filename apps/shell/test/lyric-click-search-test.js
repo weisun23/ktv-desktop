@@ -2,7 +2,8 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
 const {LyricsSources}=require('../src/lyrics-sources'),{LocalLyrics}=require('../src/local-lyrics');
 const song={id:'fixture:1',name:'Paper boat (Live)(HD)',singer:'Alpha/Beta',duration:45,mediaKind:'audio'};
-async function fixture(t){const root=await fs.mkdtemp(path.join(os.tmpdir(),'ktv-click-lyrics-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const sources=new LyricsSources(path.join(root,'config.json'));const local=new LocalLyrics(path.join(root,'local'),{sources});return {root,sources,local}}
+const OFFLINE={online:{qq:false,netease:false,kugou:false,amll:false}};
+async function fixture(t){const root=await fs.mkdtemp(path.join(os.tmpdir(),'ktv-click-lyrics-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const sources=new LyricsSources(path.join(root,'config.json'));sources.configure(OFFLINE);const local=new LocalLyrics(path.join(root,'local'),{sources});return {root,sources,local}}
 async function addFolder(f,name,entries){const dir=path.join(f.root,name);await fs.mkdir(dir);for(const [file,content] of Object.entries(entries))await fs.writeFile(path.join(dir,file),content);return f.sources.addFolder(dir,name)}
 const match='[ti:Paper boat (Live)]\n[ar:Beta/Alpha]\n[length:00:45]\n[00:01.00]fixture only';
 test('explicit click searches configured source even without persistent automatic preference',async t=>{

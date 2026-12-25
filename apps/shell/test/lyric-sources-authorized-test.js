@@ -1,6 +1,7 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs/promises'), os=require('node:os'), path=require('node:path'), http=require('node:http');
 const {LyricsSources,matchRecording,fromJellyfin,fromSubsonic}=require('../src/lyrics-sources');
+const OFFLINE={online:{qq:false,netease:false,kugou:false,amll:false}};
 const target={id:'online:netease:42',platform:'netease',platformId:'42',name:'纸船 (Live)(HD)',singer:'甲/乙',duration:100,mediaKind:'audio'};
 const record={title:'纸船（Live）',artist:'乙、甲',durationMs:100100};
 test('all artists, edition, duration and platform identity are required for safe automatic matching',()=>{
@@ -38,6 +39,7 @@ test('registered folders and authorized server; exact identity only; secret neve
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
  const safe={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from('sealed:'+s),decryptString:b=>b.toString().slice(7)};
  const sources=new LyricsSources(path.join(d,'sources.json'),{safeStorage:safe});
+ sources.configure(OFFLINE);
  const folder=await sources.addFolder(library,'Authorized QQ file library');
  const endpoint='http://127.0.0.1:'+server.address().port;
  const sub=sources.addSubsonic({name:'My library',url:endpoint,key});
@@ -58,7 +60,7 @@ test('configured local source token rejects changes or other track',async t=>{
  const d=await fs.mkdtemp(path.join(os.tmpdir(),'owned-lyrics-fixture-'));t.after(()=>fs.rm(d,{recursive:true,force:true}));
  const folder=path.join(d,'lyrics');await fs.mkdir(folder);
  await fs.writeFile(path.join(folder,'match.lrc'),'[ti:'+record.title+']\n[ar:'+record.artist+']\n[length:01:40]\n[00:12.200]Fixture');
- const source=new LyricsSources(path.join(d,'s.json'));const added=await source.addFolder(folder,'Authorized folder');
+ const source=new LyricsSources(path.join(d,'s.json'));source.configure(OFFLINE);const added=await source.addFolder(folder,'Authorized folder');
  const r=await source.search(target);assert.equal(r.candidates.length,1);
  await assert.rejects(source.select({...target,id:'other'},r.candidates[0].token));
  const actual=await source.select(target,r.candidates[0].token);assert.equal(actual.lines[0].time,12200);
@@ -66,11 +68,11 @@ test('configured local source token rejects changes or other track',async t=>{
 });
 test('source binding persists chosen lyrics and restores single-song offset without touching another song',async t=>{
  const d=await fs.mkdtemp(path.join(os.tmpdir(),'binding-offset-'));t.after(()=>fs.rm(d,{recursive:true,force:true}));
- const sources=new LyricsSources(path.join(d,'s.json'));const {LocalLyrics}=require('../src/local-lyrics');
+ const sources=new LyricsSources(path.join(d,'s.json'));sources.configure(OFFLINE);const {LocalLyrics}=require('../src/local-lyrics');
  const a=new LocalLyrics(path.join(d,'lyrics'),{sources});
  const r=fromSubsonic({structuredLyrics:[{synced:true,line:[{start:1000,value:'Fixture'}]},{synced:true,kind:'translation',line:[{start:1000,value:'Sample'}]}]});
  assert.equal((await a.bindResult(target,r)).ok,true);sources.setOffset(target.id,450);
- const b=new LocalLyrics(path.join(d,'lyrics'),{sources:new LyricsSources(path.join(d,'s.json'))});
+ const bSources=new LyricsSources(path.join(d,'s.json'));bSources.configure(OFFLINE);const b=new LocalLyrics(path.join(d,'lyrics'),{sources:bSources});
  const got=await b.get(target);assert.equal(got.lines[0].time,1450);assert.equal(got.lines[0].translation,'Sample');
  assert.equal((await b.get({...target,id:'other'})).ok,false);
 });

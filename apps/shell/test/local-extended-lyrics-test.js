@@ -2,6 +2,7 @@
 const t=require('node:test'),a=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
 const {parseLocal,LocalLyrics}=require('../src/local-lyrics');
 const {LyricsSources}=require('../src/lyrics-sources');
+const OFFLINE={online:{qq:false,netease:false,kugou:false,amll:false}};
 const {buildRollingAss}=require('../src/ass-lyrics');
 const ttml=(id='42')=>`<?xml version="1.0"?><tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:amll="http://www.example.org/amll"><head><metadata><amll:meta key="musicName" value="Fixture (Live)" /><amll:meta key="artists" value="One"/><amll:meta key="artists" value="Two"/><amll:meta key="ncmMusicId" value="${id}"/></metadata></head><body><div><p begin="00:01.000" end="00:03.500"><span begin="00:01.000" end="00:01.800">A</span> <span begin="00:02.000" end="00:03.500">B</span><span ttm:role="x-translation">Translation</span></p><p begin="00:05.000" end="00:06.000">Line only</p></div></body></tt>`;
 t('TTML absolute clocks, true word times, explicit line gap and translation, mixed line/word',()=>{
@@ -28,7 +29,7 @@ t('import supports TTML/VTT/ELRC, preserves timestamps and true words across res
  const local=new LocalLyrics(root);a.equal((await local.bind(song,file)).ok,true);const got=await new LocalLyrics(root).get(song);a.equal(got.lines[0].translation,'Translation');a.equal(got.lines[0].explicitEnd,true);a.equal(got.words[0].words[1].t,2000);
  const media=path.join(root,'side.mp4');await fs.writeFile(path.join(root,'side.vtt'),'WEBVTT\n\n00:01.000 --> 00:02.000\nSide cue');const side=await local.get({...song,id:'other'},{mediaPath:media});a.equal(side.lines[0].text,'Side cue');
  const folder=path.join(root,'owned');await fs.mkdir(folder);await fs.writeFile(path.join(folder,'right.ttml'),ttml());await fs.writeFile(path.join(folder,'wrong.ttml'),ttml('99'));
- const sources=new LyricsSources(path.join(root,'sources.json'));await sources.addFolder(folder,'Owned');const matches=await sources.search(song);a.equal(matches.candidates.length,1);const choice=await sources.select(song,matches.candidates[0].token);a.equal(choice.lines[0].text,'A B');
+ const sources=new LyricsSources(path.join(root,'sources.json'));sources.configure(OFFLINE);await sources.addFolder(folder,'Owned');const matches=await sources.search(song);a.equal(matches.candidates.length,1);const choice=await sources.select(song,matches.candidates[0].token);a.equal(choice.lines[0].text,'A B');
 });
 t('ASS uses supplied explicit end, preserves karaoke silence gap',()=>{
  const got=parseLocal(ttml(),'Owned TTML'); const rows=got.lines.map(x=>({...x,words:got.words.find(w=>w.time===x.time)?.words}));

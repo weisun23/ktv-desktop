@@ -9,6 +9,14 @@ const MAX=1024*1024, MAX_TIME=24*60*60*1000, MAX_ROWS=2000;
 const MAX_SOURCES=8, MAX_FILES=800, MAX_RESULTS=30, TTL=5*60*1000;
 const BUILTIN={id:'ktv-catalog',type:'catalog',name:'麦动本机曲库歌词',enabled:true,builtin:true};
 const ACTIVE_TYPES=new Set(['folder','subsonic','jellyfin']);
+const ONLINE_SOURCES=[
+ {id:'online-qq',providerId:'qq',type:'online',name:'QQ音乐在线歌词',builtin:true},
+ {id:'online-netease',providerId:'netease',type:'online',name:'网易云在线歌词',builtin:true},
+ {id:'online-kugou',providerId:'kugou',type:'online',name:'酷狗在线歌词',builtin:true},
+ {id:'online-amll',providerId:'amll',type:'online',name:'AMLL 歌词库',builtin:true},
+];
+const ONLINE_PROVIDER_IDS=new Set(ONLINE_SOURCES.map(s=>s.providerId));
+const onlineEnabled=(config,providerId)=>config?.online?.[providerId]!==false;
 const clean=s=>String(s||'').normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
 const title=s=>clean(s).replace(/\s*[\[(](?:hd|高清|mv)[\])]\s*$/i,'').replace(/\s*([()[\]])\s*/g,'$1').trim();
 function artists(s){return (Array.isArray(s)?s:[String(s||'')]).flatMap(x=>String(x||'').split(/[/、,，﹑;；&＆]/)).map(clean).filter(Boolean).sort().join('\u0001');}
@@ -135,25 +143,28 @@ class LyricsSources {
   this.file=file;this.safeStorage=safeStorage;this.fetcher=fetcher;this.catalog=catalog;this.tokens=new Map();this.generation=0;
  }
  _config(strict=false){
-  if(!fs.existsSync(this.file))return {providers:[],preferred:null,automatic:false,offsets:{}};
+  if(!fs.existsSync(this.file))return {providers:[],preferred:null,automatic:false,offsets:{},online:{}};
   try{if(fs.statSync(this.file).size>2*MAX)throw Error();const raw=JSON.parse(fs.readFileSync(this.file,'utf8'));if(raw.version!==1||!Array.isArray(raw.providers))throw Error();
-    return {...raw,providers:raw.providers.slice(0,MAX_SOURCES*2),offsets:raw.offsets&&typeof raw.offsets==='object'?raw.offsets:{}};
-  }catch{if(strict)throw Error('歌词来源配置损坏，已保留原文件');return {providers:[],preferred:null,automatic:false,offsets:{}}}
+    const online={};if(raw.online&&typeof raw.online==='object')for(const id of ONLINE_PROVIDER_IDS)if(typeof raw.online[id]==='boolean')online[id]=raw.online[id];
+    return {...raw,providers:raw.providers.slice(0,MAX_SOURCES*2),offsets:raw.offsets&&typeof raw.offsets==='object'?raw.offsets:{},online};
+  }catch{if(strict)throw Error('歌词来源配置损坏，已保留原文件');return {providers:[],preferred:null,automatic:false,offsets:{},online:{}}}
  }
  _save(c){fs.mkdirSync(path.dirname(this.file),{recursive:true});const tmp=this.file+'.'+randomUUID()+'.tmp';try{fs.writeFileSync(tmp,JSON.stringify({...c,version:1},null,2),'utf8');fs.renameSync(tmp,this.file)}finally{try{fs.rmSync(tmp,{force:true})}catch{}}this.generation++;this.tokens.clear()}
  _add(source){const c=this._config(true);if(c.providers.filter(s=>ACTIVE_TYPES.has(s.type)).length>=MAX_SOURCES)throw Error('最多添加8个授权来源');c.providers.push(source);this._save(c);return {id:source.id};}
  _visible(c){
   const own=c.providers.filter(p=>ACTIVE_TYPES.has(p.type));
-  return this.catalog?[BUILTIN,...own]:own;
+  const online=ONLINE_SOURCES.map(s=>({...s,enabled:onlineEnabled(c,s.providerId)}));
+  return [...(this.catalog?[BUILTIN]:[]),...online,...own];
  }
  list(){const c=this._config(),p=this._visible(c);return {
-  providers:p.map(({id,name,type,dir,url,enabled,builtin})=>({id,name,type,dir,url,enabled:enabled!==false,builtin:!!builtin})),
+  providers:p.map(({id,name,type,dir,url,enabled,builtin,providerId})=>({id,name,type,dir,url,enabled:enabled!==false,builtin:!!builtin,...(providerId?{providerId}: {})})),
   preferred:p.some(s=>s.id===c.preferred)?c.preferred:null,automatic:!!c.automatic};
  }
  configure(patch){const c=this._config(true);if(typeof patch?.automatic==='boolean')c.automatic=patch.automatic;
   if(patch?.preferred===null||this._visible(c).some(s=>s.id===patch?.preferred))c.preferred=patch.preferred;
+  if(patch?.online&&typeof patch.online==='object'){const online={...(c.online||{})};for(const id of ONLINE_PROVIDER_IDS)if(typeof patch.online[id]==='boolean')online[id]=patch.online[id];c.online=online}
   this._save(c);return this.list();}
- remove(id){if(id===BUILTIN.id)throw Error('本机曲库是内置歌词来源');const c=this._config(true);c.providers=c.providers.filter(p=>p.id!==id);if(c.preferred===id)c.preferred=null;this._save(c);return this.list();}
+ remove(id){if(id===BUILTIN.id)throw Error('本机曲库是内置歌词来源');if(ONLINE_SOURCES.some(s=>s.id===id))throw Error('内置在线歌词源不能移除');const c=this._config(true);c.providers=c.providers.filter(p=>p.id!==id);if(c.preferred===id)c.preferred=null;this._save(c);return this.list();}
  async addFolder(dir,name){
   if(!localPath(dir))throw Error('请选择本机已有合法歌词的目录');
   const real=await fsp.realpath(dir);if(!localPath(real)||!(await fsp.stat(real)).isDirectory())throw Error('不是本机歌词目录');

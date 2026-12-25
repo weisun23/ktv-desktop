@@ -128,9 +128,17 @@ const kugouSearchBody = {
   },
 };
 
-test('Kugou search reuses the mobile search adapter and maps the candidate', async () => {
-  const mock = async () => jsonResponse(kugouSearchBody);
+test('Kugou search uses the HTTPS mobile endpoint and maps the candidate', async () => {
+  const calls = [];
+  const mock = async (url, init) => {
+    calls.push({ url: new URL(String(url)), init });
+    return jsonResponse(kugouSearchBody);
+  };
   const songs = await kugou.search({ query: 'Fixture Song - Fixture Artist', limit: 20, fetch: mock });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.href.startsWith('https://mobiles.kugou.com/api/v3/search/song?'));
+  assert.equal(calls[0].url.searchParams.get('keyword'), 'Fixture Song - Fixture Artist');
+  assert.equal(calls[0].url.searchParams.get('pagesize'), '20');
   assert.equal(songs.length, 1);
   assert.deepEqual(songs[0], {
     providerId: 'kugou',
@@ -149,6 +157,10 @@ test('Kugou search reuses the mobile search adapter and maps the candidate', asy
       durationMs: 240000,
     },
   });
+  await assert.rejects(
+    kugou.search({ query: 'Fixture Song - Fixture Artist', fetch: async () => jsonResponse({}, 500) }),
+    /酷狗搜索失败: HTTP 500/,
+  );
 });
 
 test('Kugou fetch signs, validates, downloads and decrypts KRC', async () => {

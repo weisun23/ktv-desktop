@@ -10,7 +10,7 @@
     "smoke": "electron . --smoke",
     "test:live": "node test/live-play-test.js && node test/live-recovery-test.js && node test/live-cache-test.js",
     "diag": "node --experimental-sqlite --no-warnings test/diag-song.js",
-    "test:online-lyrics": "node --test test/online-lyric-formats-test.js test/lyric-match-score-test.js test/online-lyrics-qq-test.js test/online-lyrics-netease-kugou-test.js test/online-lyrics-amll-test.js test/online-lyrics-registry-test.js test/online-lyrics-sources-test.js",
+    "test:online-lyrics": "node --test test/online-lyric-formats-test.js test/lyric-match-score-test.js test/online-lyrics-common-test.js test/online-lyrics-qq-test.js test/online-lyrics-netease-kugou-test.js test/online-lyrics-amll-test.js test/online-lyrics-registry-test.js test/online-lyrics-sources-test.js",
     "test:unit": "node ../player/test/ts-source-test.js && node ../player/test/mpv-player-test.js && node ../player/test/subtitle-attach-test.js && node ../player/test/source-switch-test.js && node ../player/test/accomp-hotswitch-test.js && node test/online-queue-async-test.js && node test/ipc-channels-test.js && node test/platform-auth-test.js && node test/state-test.js && node test/supervisor-test.js && node test/downloads-test.js && node test/repair-test.js && node test/tsdecrypt-test.js && node test/separator-test.js && node test/lyrics-test.js && node test/ass-lyrics-test.js && node test/covers-test.js && node test/lan-test.js",
     "dist": "electron-builder --win",
     "dist:dir": "electron-builder --win --dir"

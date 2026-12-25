@@ -349,7 +349,7 @@ class LyricsSources {
     candidates.push({token,sourceId:g.s.id,source:g.s.name,title:text(e.title),artist:text(e.artist||e.artists?.join('/')),album:text(e.album),durationMs:Number(e.durationMs||0),automatic:false,_auto:!e.forceManual&&m.automatic,detail:e.detail||m.reason});
    }
   }
-  const failed=groups.some(g=>g.error),autoCount=candidates.filter(c=>c._auto).length,allowAuto=!failed&&autoCount===1;
+  const failed=groups.some(g=>g.error),autoCount=candidates.filter(c=>c._auto).length,allowAuto=!failed&&!sourceId&&autoCount===1;
   for(const c of candidates){c.automatic=allowAuto&&c._auto;delete c._auto;}
   while(this.tokens.size>300)this.tokens.delete(this.tokens.keys().next().value);
   return {ok:true,candidates,statuses};

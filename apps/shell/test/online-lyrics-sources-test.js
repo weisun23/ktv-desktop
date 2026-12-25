@@ -82,7 +82,7 @@ test('online search uses the default title - artist query and strict identity fi
   ];
   const result = await f.sources.search(song, { sourceId: 'online-qq' });
   assert.equal(result.candidates.length, 1);
-  assert.equal(result.candidates[0].automatic, true);
+  assert.equal(result.candidates[0].automatic, false);
   assert.equal(result.statuses.length, 1);
   assert.equal(result.statuses[0].ok, true);
   const call = f.fake.calls.search.find((item) => item.providerId === 'qq');
@@ -90,6 +90,9 @@ test('online search uses the default title - artist query and strict identity fi
   assert.deepEqual(call.options.artists, ['Fixture Artist']);
   assert.equal(call.options.title, 'Fixture Song');
   assert.equal(call.options.durationMs, 240000);
+  const all = await f.sources.search(song);
+  assert.equal(all.candidates.length, 1);
+  assert.equal(all.candidates[0].automatic, true);
 
   f.fake.state.results.qq = (options) => (options.customQuery
     ? [{ ...exactQq, title: 'Other Song', artists: ['Other Artist'] }]
@@ -115,6 +118,14 @@ test('select fetches and binds an online candidate, and a changed song rejects i
   await assert.rejects(f.sources.select({ ...song, id: 'other' }, result.candidates[0].token));
 });
 
+test('online selection failures reject instead of returning empty lyrics', async (t) => {
+  const f = await setup(t);
+  f.fake.state.results.qq = [exactQq];
+  f.fake.state.fetchImpl = async () => { throw new Error('请求超时'); };
+  const result = await f.sources.search(song, { sourceId: 'online-qq' });
+  await assert.rejects(f.sources.select(song, result.candidates[0].token), /请求超时/);
+});
+
 test('same-platform recording ID trust accepts aliases and rejects another platform id', async (t) => {
   const f = await setup(t);
   const target = { ...song, title: 'Fixture Song (Live)', name: 'Fixture Song (Live)', platform: 'netease', platformId: '42' };
@@ -129,7 +140,7 @@ test('same-platform recording ID trust accepts aliases and rejects another platf
     platformId: '42',
     lookup: { id: '42' },
   }];
-  const trusted = await f.sources.search(target, { sourceId: 'online-netease' });
+  const trusted = await f.sources.search(target);
   assert.equal(trusted.candidates.length, 1);
   assert.equal(trusted.candidates[0].automatic, true);
 

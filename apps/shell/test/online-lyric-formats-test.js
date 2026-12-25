@@ -62,6 +62,11 @@ test('QRC plain text rows are preserved without fabricated word timing', () => {
   assert.equal(rows[0].words, undefined);
 });
 
+test('QRC rows with only invalid word tags do not leak raw tags as lyric text', () => {
+  const rows = parseQrcRows('[0,1000](5000,100,0)bad');
+  assert.equal(rows.length, 0);
+});
+
 test('KRC parses relative word offsets and embedded type 1 translations', () => {
   const language = Buffer.from(JSON.stringify({
     content: [{ type: 1, lyricContent: [['译', '文'], ['第二行']] }],
@@ -81,6 +86,24 @@ test('KRC parses relative word offsets and embedded type 1 translations', () => 
   assert.equal(rows[1].end, 4000);
   assert.equal(rows[1].text, '世界');
   assert.equal(rows[1].translation, '第二行');
+});
+
+test('KRC translations follow original line order across unsorted and skipped lines', () => {
+  const language = Buffer.from(JSON.stringify({
+    content: [{ type: 1, lyricContent: ['译A', '译B', '译C', '译D'] }],
+  })).toString('base64');
+  const krc = `[language:${language}]\n[3000,1000]<0,200,0>二\n[1000,2000]<0,400,0>一\n[0,0]<0,1,0>空\n[5000,1000]<0,200,0>三`;
+  const rows = parseKrcRows(krc);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].time, 1000);
+  assert.equal(rows[0].text, '一');
+  assert.equal(rows[0].translation, '译B');
+  assert.equal(rows[1].time, 3000);
+  assert.equal(rows[1].text, '二');
+  assert.equal(rows[1].translation, '译A');
+  assert.equal(rows[2].time, 5000);
+  assert.equal(rows[2].text, '三');
+  assert.equal(rows[2].translation, '译D');
 });
 
 test('KRC plain lines are kept without words and malformed input is ignored', () => {

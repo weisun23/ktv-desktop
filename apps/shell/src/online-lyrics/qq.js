@@ -38,7 +38,6 @@ async function request(method, module, param, fetchImpl, timeoutMs, label) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Cookie: 'tmeLoginType=-1;',
       'User-Agent': UA,
     },
     body,

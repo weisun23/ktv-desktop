@@ -59,6 +59,7 @@ test('QQ search sends the Lite search request and maps the candidate', async () 
   assert.equal(body.request.param.search_type, 7);
   assert.equal(body.request.param.num_per_page, 20);
   assert.equal(body.request.param.query, '晴天 - 周杰伦');
+  assert.ok(!Object.keys(calls[0].init.headers).some((name) => name.toLowerCase() === 'cookie'));
   assert.equal(songs.length, 1);
   assert.deepEqual(songs[0], {
     providerId: 'qq',
@@ -100,6 +101,7 @@ test('QQ QRC fetch decrypts lyric and translation XML', async () => {
   assert.equal(body.request.param.songID, 97773);
   assert.equal(body.request.param.qrc, 1);
   assert.equal(body.request.param.crypt, 1);
+  assert.ok(!Object.keys(calls[0].init.headers).some((name) => name.toLowerCase() === 'cookie'));
   assert.deepEqual(raw, { format: 'qrc', text: xml, translation: transXml });
 });
 
@@ -139,4 +141,22 @@ test('QQ search and lyric failures are readable Chinese errors', async () => {
     qq.fetch(candidate, { fetch: async () => jsonResponse({}, 502) }),
     /QQ音乐歌词请求失败: HTTP 502/,
   );
+});
+
+test('QQ malformed JSON and timeout responses are readable errors', async () => {
+  const malformed = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    text: async () => '{bad',
+  });
+  const timeout = async () => {
+    const error = new Error('timed out');
+    error.name = 'TimeoutError';
+    throw error;
+  };
+  await assert.rejects(qq.search({ ...query, fetch: malformed }), /无效 JSON/);
+  await assert.rejects(qq.search({ ...query, fetch: timeout }), /请求超时/);
+  const candidate = (await qq.search({ ...query, fetch: async () => jsonResponse(searchBody) }))[0];
+  await assert.rejects(qq.fetch(candidate, { fetch: malformed }), /无效 JSON/);
 });

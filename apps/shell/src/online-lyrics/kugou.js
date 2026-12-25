@@ -2,16 +2,17 @@
 
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
-const kugouSearch = require('@ktv/ktv-api/src/providers/platforms/kugou');
 const {
   fetchLimited,
   parseJsonResponse,
   normalizeArtists,
   joinArtists,
+  SEARCH_TIMEOUT_MS,
   LYRIC_TIMEOUT_MS,
 } = require('./common');
 
 const SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+const SEARCH_URL = 'https://mobiles.kugou.com/api/v3/search/song';
 const KRC_KEY = Buffer.from([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]);
 
 function md5(value) {
@@ -81,16 +82,36 @@ async function search(options = {}) {
   const query = String(options.query || '').trim();
   if (!query) return [];
   const limit = Math.min(30, Math.max(1, Number(options.limit) || 20));
-  const result = await kugouSearch.search(query, { page: 1, pageSize: limit, fetch: options.fetch });
-  if (!result?.ok) throw new Error(result?.error || '酷狗搜索失败');
-  return (Array.isArray(result.songs) ? result.songs : []).slice(0, limit).flatMap((song) => {
-    const hash = String(song.id || '').trim();
-    const title = String(song.title || '').trim();
+  const params = new URLSearchParams({
+    keyword: query,
+    page: '1',
+    pagesize: String(limit),
+    showtype: '14',
+    highlight: '',
+    tag_aggr: '1',
+    plat: '0',
+    sver: '5',
+    correct: '1',
+    api_ver: '1',
+    version: '9108',
+  });
+  const res = await fetchLimited(options.fetch, SEARCH_URL + '?' + params.toString(), {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      Referer: 'https://www.kugou.com',
+    },
+  }, { timeoutMs: SEARCH_TIMEOUT_MS });
+  if (!res.ok) throw new Error(`酷狗搜索失败: HTTP ${res.status}`);
+  const json = parseJsonResponse(res, '酷狗搜索');
+  const list = Array.isArray(json?.data?.info) ? json.data.info : [];
+  return list.slice(0, limit).flatMap((song) => {
+    const hash = String(song?.hash || song?.Hash || song?.filehash || '').trim();
+    const title = String(song?.songname || song?.songName || song?.name || '').trim();
     if (!hash || !title) return [];
-    const artists = normalizeArtists(song.artist);
+    const artists = normalizeArtists(song.singername || song.singer || '未知');
     const durationMs = Math.round(Math.max(0, Number(song.duration) || 0) * 1000);
-    const album = String(song.album || '').trim();
-    const mvId = song.mvId ? String(song.mvId) : null;
+    const album = String(song.album_name || song.albumname || '').trim();
+    const mvId = song.mvhash && String(song.mvhash) !== '0' ? String(song.mvhash) : null;
     return [{
       providerId: 'kugou',
       lookupId: hash,

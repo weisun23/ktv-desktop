@@ -27,5 +27,5 @@
 
 ## qrc-decoder
 
-- Package: `qrc-decoder@1.0.2` (MIT)，传递依赖 `pako` (MIT)
+- Package: `qrc-decoder@1.0.2` (MIT)，传递依赖 `pako` (MIT AND Zlib)
 - 用途：QQ 音乐 QRC 歌词解密（仅 `apps/shell/src/online-lyrics/qq.js`）。

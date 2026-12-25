@@ -101,10 +101,6 @@ function parseQrcLines(content) {
     }
 
     if (words.length) rows.push({ time: start, end, text: fullText, words });
-    else {
-      const text = rest.trim();
-      if (text) rows.push({ time: start, end, text });
-    }
     if (rows.length >= MAX_ROWS) break;
   }
   rows.sort((a, b) => a.time - b.time);
@@ -160,10 +156,12 @@ function parseKrcRows(text) {
   const source = text.replace(/^\uFEFF/, '');
   const translations = decodeKrcTranslations(source);
   const rows = [];
+  let lineIndex = -1;
 
   for (const rawLine of source.split(/\r?\n/)) {
     const lineMatch = rawLine.match(/^\[(\d+),(\d+)\](.*)$/);
     if (!lineMatch) continue;
+    lineIndex++;
     const start = Number(lineMatch[1]);
     const duration = Number(lineMatch[2]);
     const end = start + duration;
@@ -186,21 +184,24 @@ function parseKrcRows(text) {
       fullText += textValue;
     }
 
-    if (words.length) rows.push({ time: start, end, text: fullText, words });
+    if (words.length) {
+      const row = { time: start, end, text: fullText, words };
+      if (translations[lineIndex]) row.translation = translations[lineIndex];
+      rows.push(row);
+    }
     else {
       const plain = rest.trim();
-      if (plain && !plain.startsWith('[') && !plain.startsWith('<')) rows.push({ time: start, end, text: plain });
+      if (plain && !plain.startsWith('[') && !plain.startsWith('<')) {
+        const row = { time: start, end, text: plain };
+        if (translations[lineIndex]) row.translation = translations[lineIndex];
+        rows.push(row);
+      }
     }
     if (rows.length >= MAX_ROWS) break;
   }
 
   rows.sort((a, b) => a.time - b.time);
-  const capped = rows.slice(0, MAX_ROWS);
-  for (let i = 0; i < capped.length; i++) {
-    const translation = translations[i];
-    if (translation) capped[i].translation = translation;
-  }
-  return capped;
+  return rows.slice(0, MAX_ROWS);
 }
 
 function mergeLrcTranslation(lines, translationText) {

@@ -1,7 +1,7 @@
 <template>
   <div class="lyric-sources-panel">
-    <b>授权歌词库搜索</b>
-    <p class="hint">KTV 独立搜索本机曲库歌词、已授权本地目录和个人歌词库。QQ/网易云官方歌词接口需另外申请开发者或应用授权，当前未接入。</p>
+    <b>歌词来源搜索</b>
+    <p class="hint">KTV 独立搜索本机曲库歌词、已授权本地目录、个人歌词库和在线歌词来源（QQ音乐、网易云、酷狗、AMLL）。在线候选需核对录音身份，选择后才会保存。</p>
     <div class="ls-row">
       <input v-model="folderName" placeholder="目录名称，例如 QQ 本地歌词" maxlength="40" />
       <button :disabled="busy" @click="run(()=>api.addFolder(folderName),'已添加本地目录')">添加本地目录</button>
@@ -27,11 +27,12 @@
       <p class="hint">只读取个人库已有歌词，不进行远程歌词搜索或下载。</p>
     </details>
     <div v-for="p in providers" :key="p.id" class="ls-item">
-      <div><b>{{ p.name }}</b><small>{{ p.type==='folder'?p.dir:p.type==='catalog'?'内置本机曲库':p.type==='jellyfin'?'Jellyfin 个人授权库':'个人授权 API' }}</small></div>
+      <div><b>{{ p.name }}</b><small>{{ providerTypeLabel(p) }}</small></div>
+      <button v-if="p.type==='online'" :disabled="busy" @click="toggleOnline(p)">{{ p.enabled?'停用':'启用' }}</button>
       <button v-if="p.enabled" :disabled="busy" @click="run(()=>api.configure({preferred:p.id}),'优先来源已保存')">{{ preferred===p.id?'优先':'设为优先' }}</button>
       <button v-if="!p.builtin" :disabled="busy" @click="run(()=>api.remove(p.id),'已移除连接，原文件未删除')">移除</button>
     </div>
-    <label v-if="providers.length" class="ls-check"><input type="checkbox" :checked="automatic" :disabled="busy" @change="changeAuto($event.target.checked)" /> 本地歌词没有时自动匹配已授权来源（歌名、全歌手、版本、±3秒；MV需确认）</label>
+    <label v-if="providers.length" class="ls-check"><input type="checkbox" :checked="automatic" :disabled="busy" @change="changeAuto($event.target.checked)" /> 本地歌词没有时自动匹配已启用来源（严格核对曲名、全部歌手、版本、±3秒；MV需确认；仅唯一候选时自动使用）</label>
     <div class="ls-row">
       <input v-model="query" placeholder="留空使用当前曲名和歌手" maxlength="200" @keydown.enter="search" />
       <button class="primary" :disabled="busy" @click="search">{{ busy&&searching?'正在查找…':'搜索当前曲目' }}</button>
@@ -59,6 +60,8 @@ const query=ref(''),candidates=ref([]),statuses=ref([]),message=ref(''),error=re
 const jelly=reactive({name:'Jellyfin 个人库',url:'',key:''})
 let generation=0
 function show(t,bad=false){message.value=t;error.value=bad}
+function providerTypeLabel(p){return p.type==='catalog'?'内置本机曲库':p.type==='folder'?p.dir:p.type==='jellyfin'?'Jellyfin 个人授权库':p.type==='online'?'在线歌词源':'个人授权 API'}
+function toggleOnline(p){run(()=>api.configure({online:{[p.providerId]:!p.enabled}}),p.enabled?'已停用在线歌词来源':'已启用在线歌词来源',()=>emit('changed'))}
 function clear(){generation++;candidates.value=[];statuses.value=[]}
 function update(r){if(r?.providers){providers.value=r.providers;preferred.value=r.preferred;automatic.value=!!r.automatic};if(typeof r?.songOffset==='number')offset.value=r.songOffset}
 async function refresh(){if(!api)return;const id=props.songId;try{const r=await api.list();if(id===props.songId&&r.ok)update(r)}catch{show('无法读取来源设置',true)}}
@@ -73,7 +76,7 @@ async function addJellyfin(){await run(()=>api.addJellyfin({...jelly}),'Jellyfin
 function changeAuto(on){run(()=>api.configure({automatic:on}),'自动匹配设置已保存',()=>emit('changed'))}
 async function search(){
  if(!props.songId){show('请先播放曲目，再搜索歌词。',true);return}
- if(!providers.value.some(p=>p.enabled)){show('请先添加已授权歌词来源。',true);return}
+ if(!providers.value.some(p=>p.enabled)){show('请先启用至少一个歌词来源。',true);return}
  clear();const seq=generation,id=props.songId;searching.value=true
  await run(()=>api.search(query.value),'',r=>{
   if(seq!==generation||id!==props.songId)return

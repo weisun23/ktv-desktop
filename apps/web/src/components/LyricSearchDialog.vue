@@ -18,7 +18,7 @@
           <div v-if="busy && searching" class="empty" role="status">正在搜索同步歌词，播放仍可继续…</div>
           <div v-else-if="!candidates.length" class="empty">
             <strong>没有找到可靠的同步歌词</strong>
-            <p>已搜索 KTV 自身可用来源及当前曲目对应的本地歌词。可换关键词、选择已授权来源或直接导入 LRC / YRC / TTML / VTT / ELRC。</p>
+            <p>已搜索 KTV 自身可用来源及当前曲目对应的本地/在线歌词。可换关键词、选择已启用来源或直接导入 LRC / YRC / TTML / VTT / ELRC。</p>
           </div>
           <div v-else class="results">
             <p class="hint">找到 {{ candidates.length }} 个同曲名、歌手及版本的候选。确认录音及时间轴，MV 尤其可能有片头偏移。</p>
@@ -34,10 +34,11 @@
           </div>
           <details class="connections">
             <summary>管理独立歌词来源 <span>{{ providers.filter(p=>p.enabled).length }} 个已启用</span></summary>
-            <p class="hint">KTV 独立查询自身曲库与用户授权的歌词库，无需运行其他播放器。QQ / 网易云官方歌词 API 需要单独的开发者接入或应用授权，目前未配置；已有合法 LRC / YRC / TTML / VTT / ELRC 可按目录添加。</p>
+            <p class="hint">KTV 独立查询本机曲库、已授权歌词库和在线歌词来源（QQ音乐、网易云、酷狗、AMLL）。在线候选需核对录音身份，选择后才会保存；可在下方逐个停用。</p>
             <div v-for="p in providers" :key="p.id" class="provider">
-              <div><b>{{ p.name }}</b><p>{{ p.type==='catalog'?'KTV 内置本地曲库':p.type==='folder'?'本地歌词目录':p.type==='jellyfin'?'独立 Jellyfin 个人库':'个人 OpenSubsonic 库' }} · {{ p.enabled?'已启用':'已停用' }}</p></div>
-              <button v-if="!p.builtin" :disabled="busy" @click="configure(()=>api.remove(p.id),'已移除来源，原文件保留')">移除</button>
+              <div><b>{{ p.name }}</b><p>{{ providerTypeLabel(p) }} · {{ p.enabled?'已启用':'已停用' }}</p></div>
+              <button v-if="p.type==='online'" :disabled="busy" @click="toggleOnline(p)">{{ p.enabled?'停用':'启用' }}</button>
+              <button v-else-if="!p.builtin" :disabled="busy" @click="configure(()=>api.remove(p.id),'已移除来源，原文件保留')">移除</button>
             </div>
             <div class="fields"><input v-model="folderName" placeholder="目录名称（例如 QQ 本地歌词）" maxlength="40" aria-label="本地歌词目录名称" /><button :disabled="busy" @click="configure(()=>api.addFolder(folderName),'已添加本地歌词目录')">添加本地目录</button></div>
             <details class="library">
@@ -85,13 +86,15 @@ const durationText=computed(()=>props.duration>0?formatDuration(props.duration):
 let request=0
 function formatDuration(ms){const seconds=Math.round(ms/1000);return Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')}
 function show(text,bad=false){message.value=text;error.value=bad}
+function providerTypeLabel(p){return p.type==='catalog'?'KTV 内置本地曲库':p.type==='folder'?'本地歌词目录':p.type==='jellyfin'?'独立 Jellyfin 个人库':p.type==='online'?'在线歌词源':'个人 OpenSubsonic 库'}
+function toggleOnline(p){return configure(()=>api.configure({online:{[p.providerId]:!p.enabled}}),p.enabled?'已停用在线歌词来源':'已启用在线歌词来源')}
 function active(seq,id){return request===seq&&props.open&&String(props.song?.id)===id}
 function report(r){candidates.value=r?.candidates||[];statuses.value=r?.statuses||[];if(r?.selectionError)show(r.selectionError,true)}
 function onKey(e){if(e.key==='Escape'){e.preventDefault();emit('close')}}
 function applyList(r){if(r?.providers)providers.value=r.providers;if(typeof r?.songOffset==='number')offset.value=r.songOffset}
 watch([()=>props.open,()=>props.song?.id],async([open,id])=>{
   const seq=++request;busy.value=false;searching.value=false;show('');providers.value=[];offset.value=0;sourceId.value='';report(props.initial)
-  library.key='';jelly.key='';query.value=[props.song?.name||props.song?.title,props.song?.singer||props.song?.artist].filter(Boolean).join(' ')
+  library.key='';jelly.key='';query.value=[props.song?.name||props.song?.title,props.song?.singer||props.song?.artist].filter(Boolean).join(' - ')
   if(!open)return
   await nextTick();queryInput.value?.focus()
   try{const r=await api.list();if(active(seq,String(id))){applyList(r);if(!props.initial)await search()}}catch{if(active(seq,String(id)))show('无法读取歌词来源，请重试。',true)}

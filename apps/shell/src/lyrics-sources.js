@@ -220,8 +220,8 @@ class LyricsSources {
  async _search(source,song,query,filterQuery){
   if(source.type==='online'){
    const providerId=source.providerId;
-   const found=await this.onlineLyrics.searchLyrics(providerId,{query,customQuery:filterQuery,title:song.title||song.name,artist:song.artist||song.singer,artists:normalizeArtists(song.artist||song.singer),album:song.album,durationMs:targetDuration(song),platform:song.platform,platformId:song.platformId,limit:20,fetch:this.fetcher});
-   return (Array.isArray(found)?found:[]).slice(0,MAX_RESULTS).map(c=>({
+   const found=await this.onlineLyrics.searchLyrics(providerId,{query,customQuery:filterQuery,title:song.title||song.name,artist:song.artist||song.singer,artists:normalizeArtists(song.artist||song.singer),album:song.album,durationMs:targetDuration(song),platform:song.platform,platformId:song.platformId,limit:50,fetch:this.fetcher});
+   return (Array.isArray(found)?found:[]).filter(c=>matchOnlineRecording(song,{title:c.title,artists:c.artists,artist:(c.artists||[]).join('/'),platform:c.platform,platformId:c.platformId,platformIds:c.platformIds,durationMs:Number(c.durationMs)||0,mvId:c.mvId||null}).exact).slice(0,20).map(c=>({
     key:String(c.lookupId||''),title:c.title,artist:(c.artists||[]).join('/'),artists:c.artists,album:c.album||'',durationMs:Number(c.durationMs)||0,platform:c.platform,platformId:c.platformId,platformIds:c.platformIds,mvId:c.mvId||null,online:true,
     load:async()=>{
      let raw=await this.onlineLyrics.fetchLyrics(providerId,c,{fetch:this.fetcher});

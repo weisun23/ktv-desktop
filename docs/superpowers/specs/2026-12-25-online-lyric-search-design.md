@@ -211,8 +211,8 @@
 
 新增 `apps/shell/src/online-lyric-formats.js`（纯函数，可单测）：
 
-- 导出 `parseQrcText(text, { translation })`、`parseKrcText(text, { translation })`、`parseOnlineLyric(raw, sourceName)`；本期只处理翻译，不处理罗马音。
-- `parseOnlineLyric` 根据 `raw.format` 分派：
+- 导出 `extractQrcContent(xml)`、`parseQrcRows(text, { translation })`、`parseKrcRows(text)`、`mergeLrcTranslation(lines, translationText)`；本期只处理翻译，不处理罗马音。
+- `LyricsSources._parseOnline(raw, sourceName)` 根据 `raw.format` 分派：
   - `lrc` / `yrc` / `ttml`：复用 `local-lyrics.js` 的 `parseLocal`（已有 TTML/VTT/ELRC/YRC 支持）。
   - `qrc`：解析 QRC XML → 行数组 → 调用 `lyrics-sources.js` 暴露的 `fromRows` 或同等规范化函数，产出 `{ok, source, lines, lrc, words}`。
   - `krc`：解析 KRC 文本 → 行数组 → 同上。
@@ -257,7 +257,7 @@
 1. UI 调用 `lyrics.sources.search({songId, query, sourceId})`。
 2. 主进程 `LyricsSources.search` 并行调用各启用来源的 `_search`；在线来源调用 `packages/ktv-api` provider 搜索，按身份校验筛选并排序。
 3. 返回候选（含来源、标题、歌手、专辑、时长、detail、automatic）和每来源状态；候选 token 保存 entry 和 5 分钟 TTL。
-4. 用户点击「使用歌词」→ `lyrics:sources:select` → `select(song, token)` → provider `fetchLyrics` → `parseOnlineLyric` → `sanitizedResult` → `LocalLyrics.bindResult` 写入绑定 → 刷新当前歌词。
+4. 用户点击「使用歌词」→ `lyrics:sources:select` → `select(song, token)` → provider `fetchLyrics` → `_parseOnline` → `sanitizedResult` → `LocalLyrics.bindResult` 写入绑定 → 刷新当前歌词。
 
 自动匹配（用户已开启）：
 1. 本地/绑定/同名/内嵌歌词缺失时，`LocalLyrics._get` 调用 `sources.best(song)`。

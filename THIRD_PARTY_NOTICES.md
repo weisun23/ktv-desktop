@@ -31,5 +31,7 @@ The packaged application may include or depend on the following projects. Their 
 | FFmpeg | LGPL/GPL depending on build | https://ffmpeg.org/legal.html |
 | Demucs | MIT | https://github.com/facebookresearch/demucs |
 | PyTorch | BSD-3-Clause | https://github.com/pytorch/pytorch |
+| qrc-decoder | MIT | https://www.npmjs.com/package/qrc-decoder |
+| pako | MIT | https://github.com/nodeca/pako |
 
 Before distributing binaries, include the exact license and notice files required by the bundled runtime versions.

@@ -29,7 +29,9 @@ function startServer({ bytes = 200000, fail = false, delay = 0 } = {}) {
     if (fail) { res.writeHead(500); return res.end('boom'); }
     if (delay) await sleep(delay);
     res.writeHead(200, { 'Content-Type': 'video/MP2T', 'Content-Length': String(bytes) });
-    const chunk = Buffer.alloc(8192, 7);
+    // Synthetic unencrypted MPEG-TS bytes start with the TS sync byte 0x47;
+    // otherwise the download pipeline treats them as an unknown encrypted TS.
+    const chunk = Buffer.alloc(8192, 0x47);
     let sent = 0;
     while (sent < bytes) {
       const n = Math.min(chunk.length, bytes - sent);
